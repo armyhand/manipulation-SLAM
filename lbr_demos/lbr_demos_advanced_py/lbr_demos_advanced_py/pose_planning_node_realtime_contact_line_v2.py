@@ -1,24 +1,29 @@
-import math
-import rclpy
-from rclpy.node import Node
-from geometry_msgs.msg import Pose, Vector3
-import numpy as np
-from .motion_planning import Motion_planning
-# import ros2_numpy as rnp
-from tutorial_interfaces.msg import Cloud, Array3
-from .tac3d_test import gripper_force_direct, gripper_force_only
-from scipy.spatial.transform import Rotation as R
+"""N0 初始轨迹，N1 下降接触，N2 接触偏转，N3 保持纵向接触横移。"""
 
-import csv
-import json
+import copy
 import math
+import multiprocessing as mp
+import os
+import queue
 import sys
 import threading
-from datetime import datetime
+import time
 from pathlib import Path
-from typing import Any, Tuple
+from types import SimpleNamespace
+
+import numpy as np
+import rclpy
+from geometry_msgs.msg import Pose, Vector3
+from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
+from rclpy.executors import MultiThreadedExecutor
+from rclpy.node import Node
+from scipy.spatial.transform import Rotation as R
+from tutorial_interfaces.msg import Cloud
+
 from .contact_analysis import estimate_rotation_center
+from .motion_planning import Motion_planning
 from .n3_contact_optimizer import N3ContactConfig, N3ContactOptimizer
+from .tac3d_test import gripper_force_direct, gripper_force_only
 
 CONTACT_GRAPH_DIR = Path(
     "/home/armyhand/contact_point_estimation_and_scene_reconstruct/robot_pivoting_estimate"
@@ -28,7 +33,6 @@ if CONTACT_GRAPH_DIR.exists() and str(CONTACT_GRAPH_DIR) not in sys.path:
 try:
     from contact_line_factor_graph import (  # type: ignore
         GtsamContactLineISAM2,
-        ContactLineResult,
         ROTATION_LEFT_GT,
         ROTATION_RIGHT_GT,
         TRANS_LEFT_GT,
@@ -36,29 +40,16 @@ try:
         select_top_n_indices,
         estimate_rigid_transform_kabsch,
         initial_line_from_object_poses,
-        line_point_near_reference,
-        evaluate_line_result,
         normalize,
     )
     from gtsam_tactile_factor_graph import make_pose, se3_log  # type: ignore
-    from slipping_detection import moving_average, robust_center_scale, robust_zscore, baseline_correct, \
-        compute_side_features, detect_contact_frames, group_events
-
 except Exception as exc:
     raise ImportError(
         f"Failed to import contact-line estimation dependencies from {CONTACT_GRAPH_DIR}"
     ) from exc
 
-"""
-在平面上进行偏转实验
-260904问题：转动过程如何确保支持力保持在合力范围内是需要调整的，既不过大也不过小。（绕平面旋转已解决，关键在于1）首先在接触后只进行z方向的调整；2）旋转过程中兼顾力矩和力的范围，先优先调整力矩的范围，无法实现的话再调整力的范围；3）接触后就不再跟随z方向的轨迹，只跟随xy方向的轨迹）
-
-根本目的是：通过绕各个方向偏转稳定估计接触点、线、面以及其坐标.
-260907问题：接触转动过程接触过程复杂：触觉传感器算一层弹簧，机械臂控制算另一层。（解决方法：引入导纳-力控混合控制，运动过程严格遵循发布的时序，接触后使用导纳控制进行位置的调整；如果力超过安全阈值，那么进入力控制阶段）
-技术路线：1）引入导纳-力混合控制，实现柔顺接触偏转；检测点、线估计结果。2）引入准静态摩擦模型，实现无滑移偏转；检测点、线估计结果。3）收集点偏转、线偏转、面偏转数据，进行对比分析。4）采集力和力矩数据，对接触区域进行粗粒度分类。
-导纳控制已解决，关键在于控制接触速度，使力的变化不至于太剧烈；控制导纳的调整速度，避免过振荡；最后才是刚度和阻尼的调整，对于刚体之间的碰撞，刚度要设置的大一些（>1000），这样才能保证位移较小；阻尼的设置要适当大一些；惯性参数的设置也要大一些（40～100）。
-261012问题：偏转优化过程仍存在不合理现象。
-"""
+# 偏转使用原优化器。N3 只执行平面轨迹和接触力调节。
+ROTATION_INPUTS = ('P_l', 'P_r', 'Fr_l', 'Fr_r', 'F_l', 'F_r', 'pose')
 
 
 class MinimumJerkPosePlanner(Node):
@@ -66,12 +57,6 @@ class MinimumJerkPosePlanner(Node):
         super().__init__('min_jerk_pose_planner_py')
         self.Q = None
         self.cmd = Pose()
-        self.v_vec = None
-        self.contact_region = None
-        self.contact_region_candidates = []
-        self._contact_region_samples = []
-        self._contact_region_stable_count = 0
-        self._contact_approach_velocity = None
         self._trajectory_command_position = None
         self._trajectory_velocity = np.zeros(3, dtype=float)
         self.admittance_displacement = np.zeros(6, dtype=float)
@@ -84,9 +69,8 @@ class MinimumJerkPosePlanner(Node):
         self.current = None
         self.target = None
         self.total_time = 0.0
-        self.sampling_time = 0.01
         self.freq = 100
-        self.velocity = 0.0045 ##轨迹的期望运动速度m/s
+        self.velocity = 0.004 ##轨迹的期望运动速度m/s
         self.rotation_w = 0.02 ##轨迹的期望角速度rad/s
         self.start_time = None
         self.X, self.Y, self.Z = None, None, None
@@ -94,10 +78,14 @@ class MinimumJerkPosePlanner(Node):
         self.world_rotation_line_direction = np.array([0.0, 0.0, 1.0], dtype=np.float64)
         self.world_rotation_angle = np.deg2rad(-20.0)
         self.world_rotation_position_step = 0.006
-        self.small_rotation_sequence = None
-        # N=3 第二阶段：让旋转轴绕其垂线完整扫掠一周。
-        self.world_rotation_axis_sweep_angle = 2.0 * np.pi
-        self.world_rotation_axis_sweep_step = 0.006
+        self.small_rotation_sequence = (
+            (np.deg2rad(3.0), np.array([1., 0., 0.])),
+            (np.deg2rad(-3.0), np.array([1., 0., 0.])),
+            (np.deg2rad(3.0), np.array([0., 1., 0.])),
+            (np.deg2rad(-3.0), np.array([0., 1., 0.])),
+        )
+        self.n3_displacement_xy = np.array([0.0, -0.1])  # 基坐标系，m
+        self.n3_force_limit_xy = 2.0  # 每个横向分量的绝对值，N
 
         self.pose_pub = self.create_publisher(Pose, '/lbr/command/pose', 1)
         self.pose_sub = self.create_subscription(Pose, '/lbr/state/pose',
@@ -118,16 +106,9 @@ class MinimumJerkPosePlanner(Node):
         self.F_x_1 = np.zeros(0)
         self.F_y_1 = np.zeros(0)
         self.F_z_1 = np.zeros(0)
-        self.R_x_1 = np.zeros(0)
-        self.R_y_1 = np.zeros(0)
-        self.R_z_1 = np.zeros(0)
         self.f_x_mean = None
         self.f_y_mean = None
         self.f_z_mean = None
-        self.r_x_mean = None
-        self.r_y_mean = None
-        self.r_z_mean = None
-
         self.N_list = []
         self.Force_left = []  # 左手合力集合
         self.Force_right = []  # 右手合力集合
@@ -141,96 +122,43 @@ class MinimumJerkPosePlanner(Node):
         self.Displacement_right = []
         self.F_x, self.F_y, self.F_z, self.R_x, self.R_y, self.R_z = [], [], [], [], [], []
         self.Pose, self.Time, self.Quat = [], [], []
-        self.Pose_tool_all = np.zeros(0)
         self.fordis_left_mean, self.fordis_right_mean = 0.0, 0.0
 
         self.force_inside_flag = False
         self.force_above_flag = False
         self.moment_above_flag = False
         self.force_control_flag = False
-        self.force_pid_integral = 0.0
-        self.force_pid_previous_error = 0.0
-        self.force_pid_cycles = 0
-        self.z_delta = 0.0
-        self.force_pid_primary_timeout = 200
-        self.move_hori_flag = False
+        # 各轴独立保存微分历史。原 PID 的积分增益为零。
+        self.force_pid_previous_error = np.zeros(3)
+        self._adjustment_started = None
         self.i = 0
         self.N = 0
         self.contact_rotation_motion_count = 0
         self.n_now = 0
 
         self.window_size = 20
-        self.buffer = np.zeros((self.window_size, 3), dtype=np.float64)
-        self.sum = np.zeros(3, dtype=np.float64)
-        self.count = 0
-        self.pos = 0
-
-        self.transforms_GS = np.array([
-            [-1, 0, 0, 0],
-            [0, 1, 0, 0],
-            [0, 0, -1, 300],
-            [0, 0, 0, 1]
-        ], dtype=float)
-        self.contact_start_frame = None
         self.contact_active = False
-        self.contact_rotation_motion_count = 0
-        self.contact_force_threshold = 0.2
-        self.contact_threshold = None
-        self.slip_threshold = None
-        self.slip_score = None
+        self.contact_region = None
+        self.contact_region_candidates = []
+        self._contact_region_window = 200
+        self._contact_region_samples = []
         self.Slip_score = []
-        self.slip_pause = False
-        self.contact_lost_pause = False
-        self._slip_recovery_count = 0
-        self._contact_recovery_count = 0
-        self._safety_log_counter = 0
-        self._safety_pause_reason = 'none'
-        self._tactile_feature_score = 0.0
-        self._slip_feature_history = []
-        self.friction_coefficient = 0.3
-        self.friction_coefficient_min = 0.1
-        self.friction_coefficient_max = 1.5
-        self.friction_safety_factor = 0.7
-        self._tangent_direction = np.zeros(3, dtype=float)
-        self._friction_margin = 0.0
-        self._friction_samples = []
-        self._tangent_admittance_scale = 1.0
-        self.active_probe_displacement = 0.002
-        self.active_probe_start_frame = None
-        self.active_probe_positions = []
-        self.active_probe_forces = []
-        self.active_probe_origin = None
-        self.active_probe_command_position = None
-        self.active_probe_orientation = None
-        self.active_probe_direction_index = 0
-        self.active_probe_returning = False
-        self.active_probe_motion_count = 0
-        self.active_contact_stiffness = None
+        self._input_times = {}
+        self._rotation_config = N3ContactConfig(linear_speed=self.velocity, angular_speed=self.rotation_w)
+        self._rotation_optimizer = None
+        self._rotation_trajectory = None
+        self._rotation_lever_arm_segments = []
+        self._rotation_reference_samples = []
+        self._rotation_reference_count = 100
         self.estimated_contact_normal = None
-        self.n3_reference_sample_count = 100
-        self.n3_reference_force_samples = []
-        self.n3_reference_normal_force = None
-        self.n3_reference_tangent_force = None
-        self.n3_reference_ready = False
-        self.mu_safe = None
-        self._n3_lever_arm_segments = []
-        self.feature_series_base = None
+        self._reference_rotation = None
+        self._rotation_last_reason = None
+        self._contact_frames = 0
+        self._reference_stamps = (-np.inf, -np.inf)
         self.contact_line_frame_step = 5
         self.contact_line_min_frames = self.contact_line_frame_step + 1
         self.contact_line_top_n = 50
-        self.contact_line_result = None
-        self.contact_line_incremental_result = None
         self.contact_line_rebuild_result = None
-        self.contact_line_estimator = None
-        self.contact_line_tactile_transforms = np.zeros((0, 4, 4), dtype=float)
-        self.contact_line_processed_frames = []
-        self.contact_line_incremental_object_poses = []
-        self.contact_line_incremental_line_points = []
-        self.contact_line_incremental_line_directions = []
-        self.contact_line_incremental_wrench_origins = []
-        self.contact_line_estimation_started = False
-        self.contact_line_estimation_running = False
-        self.contact_line_estimation_thread = None
         self.contact_line_lock = threading.Lock()
 
         self.P_l_sub = self.create_subscription(
@@ -254,627 +182,62 @@ class MinimumJerkPosePlanner(Node):
         self.Mr_r_sub = self.create_subscription(
             Vector3, '/resultant_moment_r', self.on_Mr_r, 10)
 
-        # # 可选：从话题接收目标 Pose
-        # self.target_sub = self.create_subscription(Pose, 'target/pose',
-        #                                            self.on_target, 1
-
     def on_P_l(self, msg: Cloud):
         xyz = np.vstack([msg.row1, msg.row2, msg.row3]).T  # shape (400,3)
         self.P_l = xyz
-        self._n3_note_sample('P_l')
-        # self.get_logger().info(f'P_l array shape: {xyz.shape}')
+        self._note_sample('P_l')
 
     def on_P_r(self, msg: Cloud):
         xyz = np.vstack([msg.row1, msg.row2, msg.row3]).T  # shape (400,3)
         self.P_r = xyz
-        self._n3_note_sample('P_r')
-        # self.get_logger().info(f'P_r array shape: {xyz.shape}')
+        self._note_sample('P_r')
 
     def on_D_l(self, msg: Cloud):
         xyz = np.vstack([msg.row1, msg.row2, msg.row3]).T  # shape (400,3)
         self.D_l = xyz
-        # self.get_logger().info(f'D_l array shape: {xyz.shape}')
+        self._note_sample('D_l')
 
     def on_D_r(self, msg: Cloud):
         xyz = np.vstack([msg.row1, msg.row2, msg.row3]).T  # shape (400,3)
         self.D_r = xyz
-        # self.get_logger().info(f'D_r array shape: {xyz.shape}')
+        self._note_sample('D_r')
 
     def on_F_l(self, msg: Cloud):
         xyz = np.vstack([msg.row1, msg.row2, msg.row3]).T  # shape (400,3)
         self.F_l = xyz
-        self._n3_note_sample('F_l')
-        # self.get_logger().info(f'F_l array shape: {xyz.shape}')
+        self._note_sample('F_l')
 
     def on_F_r(self, msg: Cloud):
         xyz = np.vstack([msg.row1, msg.row2, msg.row3]).T  # shape (400,3)
         self.F_r = xyz
-        self._n3_note_sample('F_r')
-        # self.get_logger().info(f'F_r array shape: {xyz.shape}')
+        self._note_sample('F_r')
+
+    @staticmethod
+    def _tactile_vector(msg: Vector3):
+        # 任一分量无效就丢弃整帧，避免把异常值当作接触力或用于零偏标定。
+        vector = np.array([[msg.x, msg.y, msg.z]], dtype=float)
+        if not np.isfinite(vector).all() or np.any(np.abs(vector) > 1e10):
+            vector.fill(np.nan)
+        return vector
 
     def on_Fr_l(self, msg: Vector3):
-        # 提取并清理XYZ数据
-        if hasattr(msg, 'x') and hasattr(msg, 'y') and hasattr(msg, 'z'):
-            x_val = self.clean_single_float(msg.x)
-            y_val = self.clean_single_float(msg.y)
-            z_val = self.clean_single_float(msg.z)
-
-            self.Fr_l = np.array([x_val, y_val, z_val]).reshape(1, 3)
-            self._n3_note_sample('Fr_l')
-            # self.get_logger().info(f'Fr_l: {self.Fr_l}')
-        else:
-            self.get_logger().info(f'Don\'t Received left positions array shape')
+        self.Fr_l = self._tactile_vector(msg)
+        self._note_sample('Fr_l')
 
     def on_Fr_r(self, msg: Vector3):
-        # 提取并清理XYZ数据
-        if hasattr(msg, 'x') and hasattr(msg, 'y') and hasattr(msg, 'z'):
-            x_val = self.clean_single_float(msg.x)
-            y_val = self.clean_single_float(msg.y)
-            z_val = self.clean_single_float(msg.z)
-
-            self.Fr_r = np.array([x_val, y_val, z_val]).reshape(1, 3)
-            self._n3_note_sample('Fr_r')
-            # self.get_logger().info(f'Fr_r: {self.Fr_r}')
-        else:
-            self.get_logger().info(f'Don\'t Received left positions array shape')
+        self.Fr_r = self._tactile_vector(msg)
+        self._note_sample('Fr_r')
 
     def on_Mr_l(self, msg: Vector3):
-        # 提取并清理XYZ数据
-        if hasattr(msg, 'x') and hasattr(msg, 'y') and hasattr(msg, 'z'):
-            x_val = self.clean_single_float(msg.x)
-            y_val = self.clean_single_float(msg.y)
-            z_val = self.clean_single_float(msg.z)
-
-            self.Mr_l = np.array([x_val, y_val, z_val]).reshape(1, 3)
-            self.Matrix_left.append(self.Mr_l)
-            # self.get_logger().info(f'Mr_r: {self.Mr_l}')
-        else:
-            self.get_logger().info(f'Don\'t Received left positions array shape')
+        self.Mr_l = self._tactile_vector(msg)
+        self.Matrix_left.append(self.Mr_l)
 
     def on_Mr_r(self, msg: Vector3):
-        # 提取并清理XYZ数据
-        if hasattr(msg, 'x') and hasattr(msg, 'y') and hasattr(msg, 'z'):
-            x_val = self.clean_single_float(msg.x)
-            y_val = self.clean_single_float(msg.y)
-            z_val = self.clean_single_float(msg.z)
-
-            self.Mr_r = np.array([x_val, y_val, z_val]).reshape(1, 3)
-            self.Matrix_right.append(self.Mr_r)
-            # self.get_logger().info(f'Mr_r: {self.Mr_r}')
-        else:
-            self.get_logger().info(f'Don\'t Received left positions array shape')
-
-    def poses_from_realtime(
-            self,
-            pose_data: list | np.ndarray | None = None,
-            quat_data: list | np.ndarray | None = None,
-            frames: np.ndarray | None = None,
-    ) -> np.ndarray:
-        poses = []
-        if pose_data is None:
-            pose_data = self.Pose
-        if quat_data is None:
-            quat_data = self.Quat
-
-        positions_mm = np.array(pose_data).reshape(-1, 3) * 1000
-        quaternions_xyzw = np.array(quat_data).reshape(-1, 4)
-        if frames is not None:
-            positions_mm = positions_mm[frames]
-            quaternions_xyzw = quaternions_xyzw[frames]
-        for position, quaternion in zip(positions_mm, quaternions_xyzw):
-            rotation = R.from_quat(quaternion).as_matrix()
-            poses.append(make_pose(rotation, position))
-
-        return np.asarray(poses)
-
-    def wrenches_from_realtime(
-            self,
-            frames: np.ndarray,
-            F_x: list | np.ndarray | None = None,
-            F_y: list | np.ndarray | None = None,
-            F_z: list | np.ndarray | None = None,
-            R_x: list | np.ndarray | None = None,
-            R_y: list | np.ndarray | None = None,
-            R_z: list | np.ndarray | None = None,
-    ) -> Tuple[np.ndarray, np.ndarray]:
-        """由实时缓存计算夹爪坐标系合力和合力矩。"""
-        if F_x is None:
-            F_x = self.F_x
-        if F_y is None:
-            F_y = self.F_y
-        if F_z is None:
-            F_z = self.F_z
-        if R_x is None:
-            R_x = self.R_x
-        if R_y is None:
-            R_y = self.R_y
-        if R_z is None:
-            R_z = self.R_z
-
-        frames = np.asarray(frames, dtype=int).reshape(-1)
-        forces = np.column_stack([F_x, F_y, F_z]).astype(float, copy=False)
-        moments = np.column_stack([R_x, R_y, R_z]).astype(float, copy=False)
-        if len(forces) == 0:
-            raise ValueError("No realtime wrench samples are available.")
-        if np.any(frames < 0) or np.any(frames >= len(forces)):
-            raise IndexError("Wrench frame index is outside the realtime buffer.")
-
-        return forces[frames], moments[frames]
-
-    def tactile_transforms_from_realtime(self,
-                                         frames: np.ndarray,
-                                         top_n: int = 50,
-                                         position_left_data: list | np.ndarray | None = None,
-                                         position_right_data: list | np.ndarray | None = None,
-                                         displacement_left_data: list | np.ndarray | None = None,
-                                         displacement_right_data: list | np.ndarray | None = None,
-                                         contact_start_frame: int | None = None,
-                                         ) -> np.ndarray:
-        """从触觉 marker 位移估计每个分析帧的触觉相对物体变换。"""
-        if position_left_data is None:
-            position_left_data = self.Position_left
-        if position_right_data is None:
-            position_right_data = self.Position_right
-        if displacement_left_data is None:
-            displacement_left_data = self.Displacement_left
-        if displacement_right_data is None:
-            displacement_right_data = self.Displacement_right
-        if contact_start_frame is None:
-            contact_start_frame = self.contact_start_frame
-
-        frames = np.asarray(frames, dtype=int).reshape(-1)
-        position_left = np.asarray(position_left_data, dtype=float)
-        position_right = np.asarray(position_right_data, dtype=float)
-        displacement_left = np.asarray(displacement_left_data, dtype=float)
-        displacement_right = np.asarray(displacement_right_data, dtype=float)
-        for name, values in (
-                ("position_left", position_left),
-                ("position_right", position_right),
-                ("displacement_left", displacement_left),
-                ("displacement_right", displacement_right),
-        ):
-            if values.ndim != 3 or values.shape[2] != 3:
-                raise ValueError(f"{name} must have shape (frame_count, marker_count, 3).")
-        frame_count = len(position_left)
-        if not all(
-                len(values) == frame_count
-                for values in (position_right, displacement_left, displacement_right)
-        ):
-            raise ValueError("Realtime tactile pose buffers have inconsistent lengths.")
-        if not 0 <= contact_start_frame < frame_count:
-            raise IndexError("contact_start_frame is outside the realtime tactile buffer.")
-        if np.any(frames < contact_start_frame) or np.any(frames >= frame_count):
-            raise IndexError("Tactile transform frame is outside the contact interval.")
-        marker_count = position_left.shape[1]
-        if not all(
-                values.shape[1] == marker_count
-                for values in (position_right, displacement_left, displacement_right)
-        ):
-            raise ValueError("Realtime tactile pose buffers use inconsistent marker counts.")
-        if top_n <= 0 or top_n > marker_count:
-            raise ValueError("top_n must be within the available tactile marker count.")
-
-        selection_frame = max(0, contact_start_frame - 10)
-        left_indices = select_top_n_indices(displacement_left[selection_frame], n=top_n)
-
-        # 将触觉marker点转换成与世界坐标系对齐
-        left_initial = (
-                               ROTATION_LEFT_GT @ position_left[contact_start_frame].T
-                       ).T + TRANS_LEFT_GT
-        # initial_points = np.vstack(
-        #     [left_initial[left_indices], right_initial[right_indices]]
-        # )
-        initial_points = left_initial[left_indices]
-
-        transforms_tactile = []  ## tactile【0】到tactile【i】的变换
-        for frame in frames:
-            left_current = (ROTATION_LEFT_GT @ position_left[frame].T).T + TRANS_LEFT_GT
-            right_current = (ROTATION_RIGHT_GT @ position_right[frame].T).T + TRANS_RIGHT_GT
-            # current_points = np.vstack(
-            #     [left_current[left_indices], right_current[right_indices]]
-            # )
-            current_points = left_current[left_indices]
-            rotation, translation = estimate_rigid_transform_kabsch(
-                initial_points, current_points
-            )
-            transforms_tactile.append(make_pose(rotation, translation))
-        transforms = [self.transforms_GS @ transform for transform in transforms_tactile]
-
-        return np.asarray(transforms)
-
-    def estimate_contact_line_realtime(self,
-                                       frame_step: int = 5,
-                                       top_n: int = 50,
-                                       report_interval_frames: int = 10,
-                                       print_progress: bool = True,
-                                       snapshot: dict[str, Any] | None = None,
-                                       ) -> ContactLineResult:
-        """当接触后，执行增量因子图优化并返回最终与过程结果。"""
-        if snapshot is None:
-            snapshot = self._make_contact_line_snapshot()
-
-        contact_start_frame = int(snapshot["contact_start_frame"])
-        pose_data = snapshot["Pose"]
-        quat_data = snapshot["Quat"]
-        frame_count = len(pose_data)
-        frames = np.arange(contact_start_frame, frame_count, frame_step, dtype=int)
-        if len(frames) < 2:
-            raise ValueError(
-                f"Not enough frames for contact line estimation: "
-                f"contact_start_frame={contact_start_frame}, frame_count={frame_count}"
-            )
-
-        gripper_poses = self.poses_from_realtime(pose_data, quat_data, frames)
-        forces, moments = self.wrenches_from_realtime(
-            frames,
-            F_x=snapshot["F_x"],
-            F_y=snapshot["F_y"],
-            F_z=snapshot["F_z"],
-            R_x=snapshot["R_x"],
-            R_y=snapshot["R_y"],
-            R_z=snapshot["R_z"]
-        )
-        tactile_transforms = self.tactile_transforms_from_realtime(
-            frames,
-            top_n=top_n,
-            position_left_data=snapshot["Position_left"],
-            position_right_data=snapshot["Position_right"],
-            displacement_left_data=snapshot["Displacement_left"],
-            displacement_right_data=snapshot["Displacement_right"],
-            contact_start_frame=contact_start_frame,
-        )
-
-        initial_object_poses = np.asarray(
-            [gripper @ tactile for gripper, tactile in zip(gripper_poses, tactile_transforms)]
-        )
-        initial_point, initial_direction = initial_line_from_object_poses(
-            initial_object_poses
-        )
-
-        estimator = GtsamContactLineISAM2(
-            gripper_poses=gripper_poses,
-            tactile_transforms=tactile_transforms,
-            initial_point=initial_point,
-            initial_direction=initial_direction,
-            forces=forces,
-            moments=moments,
-        )
-        estimate = estimator.run_current()
-
-        representative_direction = normalize(np.mean(estimate["line_directions"], axis=0))
-        if np.dot(representative_direction, estimate["line_directions"][0]) < 0.0:
-            representative_direction = -representative_direction
-        reference = np.mean(gripper_poses[:, :3, 3], axis=0)
-        representative_point = line_point_near_reference(
-            np.mean(estimate["line_points"], axis=0),
-            representative_direction,
-            reference,
-        )
-
-        (
-            object_line_point_errors,
-            object_line_direction_errors_deg,
-            world_line_point_drift,
-            world_line_direction_drift_deg,
-        ) = evaluate_line_result(
-            estimate["object_poses"], estimate["line_points"], estimate["line_directions"]
-        )
-
-        return ContactLineResult(
-            data_path=Path("realtime"),
-            contact_start_frame=contact_start_frame,
-            analysis_frames=frames,
-            gripper_poses=gripper_poses,
-            tactile_transforms=tactile_transforms,
-            object_poses=estimate["object_poses"],
-            line_points=estimate["line_points"],
-            line_directions=estimate["line_directions"],
-            wrench_origin_gripper=estimate["wrench_origin_gripper"],
-            representative_point=representative_point,
-            representative_direction=representative_direction,
-            object_line_point_errors=object_line_point_errors,
-            object_line_direction_errors_deg=object_line_direction_errors_deg,
-            world_line_point_drift=world_line_point_drift,
-            world_line_direction_drift_deg=world_line_direction_drift_deg,
-            initial_point=initial_point,
-            initial_direction=initial_direction,
-            incremental_frames=np.zeros(0),
-            incremental_object_poses=np.zeros(0),
-            incremental_line_points=np.zeros(0),
-            incremental_line_directions=np.zeros(0),
-            incremental_wrench_origins_gripper=np.zeros(0),
-        )
-
-    def _copy_array_list(self, values: list) -> list:
-        return [np.array(value, copy=True) for value in values]
-
-    def _make_contact_line_snapshot(self) -> dict[str, Any]:
-        frame_count = len(self.Pose)
-        return {
-            "contact_start_frame": int(self.contact_start_frame),
-            "Pose": self._copy_array_list(self.Pose[:frame_count]),
-            "Quat": self._copy_array_list(self.Quat[:frame_count]),
-            "Position_left": self._copy_array_list(self.Position_left[:frame_count]),
-            "Position_right": self._copy_array_list(self.Position_right[:frame_count]),
-            "Displacement_left": self._copy_array_list(self.Displacement_left[:frame_count]),
-            "Displacement_right": self._copy_array_list(self.Displacement_right[:frame_count]),
-            "Force_dis_left": self._copy_array_list(self.Force_dis_left[:frame_count]),
-            "Force_dis_right": self._copy_array_list(self.Force_dis_right[:frame_count]),
-            "F_x": np.asarray(self.F_x[:frame_count], dtype=float).copy(),
-            "F_y": np.asarray(self.F_y[:frame_count], dtype=float).copy(),
-            "F_z": np.asarray(self.F_z[:frame_count], dtype=float).copy(),
-            "R_x": np.asarray(self.R_x[:frame_count], dtype=float).copy(),
-            "R_y": np.asarray(self.R_y[:frame_count], dtype=float).copy(),
-            "R_z": np.asarray(self.R_z[:frame_count], dtype=float).copy(),
-        }
-
-    def _contact_line_snapshot_ready(self) -> bool:
-        frame_count = len(self.Pose)
-        if frame_count - self.contact_start_frame < self.contact_line_min_frames:
-            return False
-        required_histories = (
-            self.Quat,
-            self.Position_left,
-            self.Position_right,
-            self.Displacement_left,
-            self.Displacement_right,
-            self.Force_dis_left,
-            self.Force_dis_right,
-        )
-        if not all(len(history) >= frame_count for history in required_histories):
-            return False
-        if not all(
-                len(history) >= frame_count for history in (self.F_x, self.F_y, self.F_z)
-        ):
-            return False
-        return all(
-            value is not None
-            for history in required_histories
-            for value in history[:frame_count]
-        )
-
-    def _start_contact_line_estimation_async(self):
-        if self.contact_line_estimation_running:
-            return
-        if not self._contact_line_snapshot_ready():
-            return
-
-        snapshot = self._make_contact_line_snapshot()
-        self.contact_line_estimation_started = True
-        self.contact_line_estimation_running = True
-        self.get_logger().info(
-            f"Starting contact line estimation from frame {snapshot['contact_start_frame']} "
-            f"with {len(snapshot['Pose'])} frames."
-        )
-
-        self.contact_line_estimation_thread = threading.Thread(
-            target=self._run_contact_line_estimation,
-            args=(snapshot,),
-            daemon=True,
-        )
-        self.contact_line_estimation_thread.start()
-
-    def _run_contact_line_estimation(self, snapshot: dict[str, Any]):
-        try:
-            rebuild_result = self.estimate_contact_line_realtime(
-                frame_step=self.contact_line_frame_step,
-                top_n=self.contact_line_top_n,
-                print_progress=False,
-                snapshot=snapshot,
-            )
-            with self.contact_line_lock:
-                self.contact_line_rebuild_result = rebuild_result
-            # self.get_logger().info(
-            #     f"rebuild_point(mm)={rebuild_result.representative_point}, "
-            #     f"rebuild_direction={rebuild_result.representative_direction}"
-            # )
-        except Exception as exc:
-            self.get_logger().error(f"Contact line estimation failed: {exc}")
-        finally:
-            self.contact_line_estimation_running = False
-
-    # def _update_contact_line_incremental_estimator(self, snapshot: dict[str, Any]) -> ContactLineResult:
-    #     contact_start_frame = int(snapshot["contact_start_frame"])
-    #     frame_count = len(snapshot["Pose"])
-    #     frames = np.arange(contact_start_frame, frame_count, self.contact_line_frame_step, dtype=int)
-    #     processed_count = len(self.contact_line_processed_frames)
-    #     if len(frames) <= processed_count:
-    #         if self.contact_line_incremental_result is None:
-    #             raise ValueError("No new contact line frame and no previous incremental result.")
-    #         return self.contact_line_incremental_result
-
-    #     new_frames = frames[processed_count:]
-    #     new_gripper_poses = self.poses_from_realtime(
-    #         snapshot["Pose"], snapshot["Quat"], new_frames
-    #     )
-    #     new_forces, new_moments = self.wrenches_from_realtime(
-    #         new_frames,
-    #         baseline_frames=10,
-    #         top_n=self.contact_line_top_n,
-    #         position_left=snapshot["Position_left"],
-    #         position_right=snapshot["Position_right"],
-    #         displacement_left=snapshot["Displacement_left"],
-    #         displacement_right=snapshot["Displacement_right"],
-    #         fordis_left=snapshot["Force_dis_left"],
-    #         fordis_right=snapshot["Force_dis_right"],
-    #         F_x=snapshot["F_x"],
-    #         F_y=snapshot["F_y"],
-    #         F_z=snapshot["F_z"],
-    #     )
-    #     new_tactile_transforms = self.tactile_transforms_from_realtime(
-    #         new_frames,
-    #         top_n=self.contact_line_top_n,
-    #         position_left_data=snapshot["Position_left"],
-    #         position_right_data=snapshot["Position_right"],
-    #         displacement_left_data=snapshot["Displacement_left"],
-    #         displacement_right_data=snapshot["Displacement_right"],
-    #         contact_start_frame=contact_start_frame,
-    #     )
-
-    #     if self.contact_line_estimator is None:
-    #         initial_object_poses = np.asarray(
-    #             [gripper @ tactile for gripper, tactile in zip(new_gripper_poses, new_tactile_transforms)]
-    #         )
-    #         initial_point, initial_direction = initial_line_from_object_poses(initial_object_poses)
-    #         self.contact_line_estimator = GtsamContactLineISAM2(
-    #             gripper_poses=new_gripper_poses,
-    #             tactile_transforms=new_tactile_transforms,
-    #             initial_point=initial_point,
-    #             initial_direction=initial_direction,
-    #             forces=new_forces,
-    #             moments=new_moments,
-    #         )
-    #         self.contact_line_tactile_transforms = np.asarray(new_tactile_transforms)
-    #     else:
-    #         self.contact_line_estimator.gripper_poses = np.concatenate(
-    #             [self.contact_line_estimator.gripper_poses, new_gripper_poses],
-    #             axis=0,
-    #         )
-    #         self.contact_line_estimator.forces = np.concatenate(
-    #             [self.contact_line_estimator.forces, new_forces], axis=0
-    #         )
-    #         self.contact_line_estimator.moments = np.concatenate(
-    #             [self.contact_line_estimator.moments, new_moments], axis=0
-    #         )
-    #         self.contact_line_tactile_transforms = np.concatenate(
-    #             [self.contact_line_tactile_transforms, new_tactile_transforms],
-    #             axis=0,
-    #         )
-    #         self.contact_line_estimator.tactile_measurements = np.asarray(
-    #             [se3_log(transform) for transform in self.contact_line_tactile_transforms]
-    #         )
-    #         new_initial_object_poses = np.asarray(
-    #             [gripper @ tactile for gripper, tactile in zip(new_gripper_poses, new_tactile_transforms)]
-    #         )
-    #         self.contact_line_estimator.initial_object_poses = np.concatenate(
-    #             [self.contact_line_estimator.initial_object_poses, new_initial_object_poses],
-    #             axis=0,
-    #         )
-
-    #     for index in range(processed_count, len(frames)):
-    #         self.contact_line_estimator.add_step(index)
-    #         step_estimate = self.contact_line_estimator.current_estimate(index + 1)
-    #         self.contact_line_processed_frames.append(int(frames[index]))
-    #         self.contact_line_incremental_object_poses.append(step_estimate["object_poses"][-1])
-    #         self.contact_line_incremental_line_points.append(step_estimate["line_points"][-1])
-    #         self.contact_line_incremental_line_directions.append(step_estimate["line_directions"][-1])
-    #         self.contact_line_incremental_wrench_origins.append(
-    #             step_estimate["wrench_origin_gripper"]
-    #         )
-
-    #     estimate = self.contact_line_estimator.current_estimate()
-    #     representative_direction = normalize(np.mean(estimate["line_directions"], axis=0))
-    #     if np.dot(representative_direction, estimate["line_directions"][0]) < 0.0:
-    #         representative_direction = -representative_direction
-    #     reference = np.mean(self.contact_line_estimator.gripper_poses[:, :3, 3], axis=0)
-    #     representative_point = line_point_near_reference(
-    #         np.mean(estimate["line_points"], axis=0),
-    #         representative_direction,
-    #         reference,
-    #     )
-
-    #     (
-    #         object_line_point_errors,
-    #         object_line_direction_errors_deg,
-    #         world_line_point_drift,
-    #         world_line_direction_drift_deg,
-    #     ) = evaluate_line_result(
-    #         estimate["object_poses"], estimate["line_points"], estimate["line_directions"]
-    #     )
-
-    #     return ContactLineResult(
-    #         data_path=Path("realtime_incremental"),
-    #         contact_start_frame=contact_start_frame,
-    #         analysis_frames=np.asarray(self.contact_line_processed_frames),
-    #         gripper_poses=self.contact_line_estimator.gripper_poses,
-    #         tactile_transforms=self.contact_line_tactile_transforms,
-    #         object_poses=estimate["object_poses"],
-    #         line_points=estimate["line_points"],
-    #         line_directions=estimate["line_directions"],
-    #         wrench_origin_gripper=estimate["wrench_origin_gripper"],
-    #         representative_point=representative_point,
-    #         representative_direction=representative_direction,
-    #         object_line_point_errors=object_line_point_errors,
-    #         object_line_direction_errors_deg=object_line_direction_errors_deg,
-    #         world_line_point_drift=world_line_point_drift,
-    #         world_line_direction_drift_deg=world_line_direction_drift_deg,
-    #         initial_point=self.contact_line_estimator.initial_point,
-    #         initial_direction=self.contact_line_estimator.initial_direction,
-    #         incremental_frames=np.asarray(self.contact_line_processed_frames),
-    #         incremental_object_poses=np.asarray(self.contact_line_incremental_object_poses),
-    #         incremental_line_points=np.asarray(self.contact_line_incremental_line_points),
-    #         incremental_line_directions=np.asarray(self.contact_line_incremental_line_directions),
-    #         incremental_wrench_origins_gripper=np.asarray(
-    #             self.contact_line_incremental_wrench_origins
-    #         ),
-    #     )
-
-    def _get_rotation_line_or_default(self) -> tuple[np.ndarray, np.ndarray]:
-        with self.contact_line_lock:
-            if self.contact_line_rebuild_result is not None:
-                return (
-                    np.array(self.contact_line_rebuild_result.representative_point, dtype=np.float64,
-                             copy=True) / 1000.0,
-                    normalize(np.array(self.contact_line_rebuild_result.representative_direction, dtype=np.float64,
-                                       copy=True)),
-                )
-        return (
-            np.array(
-                [self.current.position.x, self.current.position.y, self.current.position.z - 0.5],
-                dtype=np.float64,
-            ),
-            np.array([1.0, 0.0, 0.0], dtype=np.float64),
-        )
-
-    def _reset_contact_detection_state(self):
-        self.contact_active = False
-        self.contact_rotation_motion_count = 0
-        self.contact_region = None
-        self.contact_region_candidates = []
-        self._contact_region_samples = []
-        self._contact_region_stable_count = 0
-        self._contact_approach_velocity = None
-        self.slip_pause = False
-        self.contact_lost_pause = False
-        self._slip_recovery_count = 0
-        self._contact_recovery_count = 0
-        self._slip_feature_history = []
-        self._friction_samples = []
-        self.friction_coefficient = 0.3
-        self._friction_margin = 0.0
-        self._tangent_admittance_scale = 1.0
-        self.active_probe_start_frame = None
-        self.active_probe_positions = []
-        self.active_probe_forces = []
-        self.active_probe_origin = None
-        self.active_probe_command_position = None
-        self.active_probe_orientation = None
-        self.active_probe_direction_index = 0
-        self.active_probe_returning = False
-        self.active_probe_motion_count = 0
-        self.active_contact_stiffness = None
-        self.estimated_contact_normal = None
-        self.n3_reference_force_samples = []
-        self.n3_reference_normal_force = None
-        self.n3_reference_tangent_force = None
-        self.n3_reference_ready = False
-        self._reset_admittance_state()
-        self.contact_line_result = None
-        self.contact_line_incremental_result = None
-        self.contact_line_rebuild_result = None
-        self.contact_line_estimator = None
-        self.contact_line_tactile_transforms = np.zeros((0, 4, 4), dtype=float)
-        self.contact_line_processed_frames = []
-        self.contact_line_incremental_object_poses = []
-        self.contact_line_incremental_line_points = []
-        self.contact_line_incremental_line_directions = []
-        self.contact_line_incremental_wrench_origins = []
-        self.contact_line_estimation_started = False
-        if not self.contact_line_estimation_running:
-            self.contact_line_estimation_thread = None
+        self.Mr_r = self._tactile_vector(msg)
+        self.Matrix_right.append(self.Mr_r)
 
     def on_pose(self, msg):
-        self._n3_note_sample('pose')
+        self._note_sample('pose')
         if self.initial is None:  ##确定任务规划的起点
             self.initial = msg
             self.cmd.position.x = self.initial.position.x
@@ -882,7 +245,7 @@ class MinimumJerkPosePlanner(Node):
             self.cmd.position.z = self.initial.position.z
             self.cmd.orientation = self.initial.orientation
             self.get_logger().info('Initial pose received.')
-            
+
         else:
             # 如果已有初始与目标 且 未启动轨迹
             if self.start_time is None:
@@ -913,17 +276,11 @@ class MinimumJerkPosePlanner(Node):
                         self.F_x_1 = np.append(self.F_x_1, f_x)
                         self.F_y_1 = np.append(self.F_y_1, f_y)
                         self.F_z_1 = np.append(self.F_z_1, f_z)
-                        # self.R_x_1 = np.append(self.R_x_1, r_x)
-                        # self.R_y_1 = np.append(self.R_y_1, r_y)
-                        # self.R_z_1 = np.append(self.R_z_1, r_z)
                         self.m += 1
                     elif self.m == 20:
                         self.f_x_mean = np.mean(self.F_x_1)
                         self.f_y_mean = np.mean(self.F_y_1)
                         self.f_z_mean = np.mean(self.F_z_1)
-                        # self.r_x_mean = np.mean(self.R_x_1)
-                        # self.r_y_mean = np.mean(self.R_y_1)
-                        # self.r_z_mean = np.mean(self.R_z_1)
                         self.get_logger().info(
                             f'The mean initial force is f_x={self.f_x_mean}, f_y={self.f_y_mean}, f_z={self.f_z_mean}')
                         self.m += 1
@@ -931,25 +288,6 @@ class MinimumJerkPosePlanner(Node):
                         self.publish_at_time()
 
         self.i += 1
-
-    def clean_single_float(self, value):
-        """清理单个浮点数，处理NaN和无穷大等奇异值"""
-        import math
-
-        try:
-            # 转换为浮点数
-            float_val = float(value)
-
-            # 检查是否为NaN或无穷大
-            if math.isnan(float_val) or math.isinf(float_val):
-                return -99.0
-            # 检查是否为异常大的数值（绝对值超过1e10）
-            elif abs(float_val) > 1e10:
-                return -99.0
-            else:
-                return float_val
-        except (ValueError, TypeError):
-            return -99.0  # 转换失败时返回-99
 
     def _realtime_tactile_sample_ready(self) -> bool:
         """检查当前时刻所需的全部 Tac3D 话题是否已提供有效样本。"""
@@ -999,7 +337,7 @@ class MinimumJerkPosePlanner(Node):
         line_direction = np.asarray(line_direction, dtype=np.float64)
         direction_norm = np.linalg.norm(line_direction)
         if direction_norm < 1e-12:
-            return [start_position.copy()], [base_quat.copy()]
+            return [start_position.copy()], [start_quat.copy()]
 
         line_direction = line_direction / direction_norm
         relative_position = start_position - line_point
@@ -1028,55 +366,10 @@ class MinimumJerkPosePlanner(Node):
 
         return path_points, path_quats
 
-    def generate_axis_sweep_path_points(self, start_position, base_quat, line_point,
-                                        line_direction, sweep_angle, position_step,
-                                        fixed_rotation_angle):
-        """Sweep an axis while recomputing a fixed-angle end-effector orientation."""
-        start_position = np.asarray(start_position, dtype=np.float64)
-        base_quat = np.asarray(base_quat, dtype=np.float64)
-        line_point = np.asarray(line_point, dtype=np.float64)
-        line_direction = np.asarray(line_direction, dtype=np.float64)
-        direction_norm = np.linalg.norm(line_direction)
-        if direction_norm < 1e-12:
-            return [start_position.copy()], [start_quat.copy()]
-        line_direction = line_direction / direction_norm
-
-        # Select a stable world-frame perpendicular.  The fallback avoids a near-zero
-        # cross product when the line is parallel to the preferred reference vector.
-        reference = np.array([1.0, 0.0, 0.0], dtype=np.float64)
-        if abs(np.dot(line_direction, reference)) > 0.9:
-            reference = np.array([0.0, 1.0, 0.0], dtype=np.float64)
-        sweep_direction = np.cross(line_direction, reference)
-        sweep_direction /= np.linalg.norm(sweep_direction)
-
-        relative_position = start_position - line_point
-        radius = np.linalg.norm(relative_position -
-                                np.dot(relative_position, sweep_direction) * sweep_direction)
-        arc_length = radius * abs(sweep_angle)
-        if arc_length < 1e-12 or position_step <= 0.0:
-            num_segments = 1
-        else:
-            num_segments = max(1, int(np.ceil(arc_length / position_step)))
-
-        path_points, path_quats = [], []
-        base_rotation = R.from_quat(base_quat)
-        for step_index in range(1, num_segments + 1):
-            angle = sweep_angle * step_index / num_segments
-            sweep_rotation = R.from_rotvec(sweep_direction * angle)
-            rotated_position = sweep_rotation.apply(start_position - line_point) + line_point
-            current_line_direction = sweep_rotation.apply(line_direction)
-            fixed_angle_rotation = R.from_rotvec(current_line_direction * fixed_rotation_angle)
-            rotated_quat = (fixed_angle_rotation * base_rotation).as_quat()
-            path_points.append(rotated_position)
-            path_quats.append(rotated_quat)
-        return path_points, path_quats
-
     def As_planner(self):
         if self.initial is not None and self.target is not None:
             M = Motion_planning(dx=0.001, dy=0.001, dz=0.001)
             start = np.array([self.initial.position.x, self.initial.position.y, self.initial.position.z])
-            end = np.array([self.target.position.x, self.target.position.y, self.target.position.z])
-            # Points_recover = M.path_searching(start=start, end=end)
             self.total_time = 0.0
             Points_recover = []
             Quats_recover = []
@@ -1098,100 +391,17 @@ class MinimumJerkPosePlanner(Node):
                                                0.0,
                                                math.cos(90.0 * math.pi / 180)]))
 
-                # self.world_rotation_angle = np.deg2rad(5.0)
-                # self.world_rotation_line_point = np.array(
-                #     [self.current.position.x, self.current.position.y, self.current.position.z],
-                #     dtype=np.float64)
-                # self.world_rotation_line_direction = np.array([1.0, 0.0, 0.0], dtype=np.float64)
-                # self.get_logger().info(
-                #     f'The rotation center is {self.world_rotation_line_point}, the direction is {self.world_rotation_line_direction}')
-                # rotation_path_points, rotation_path_quats = self.generate_rotation_path_points(
-                #     start_position=start,
-                #     start_quat=q0,
-                #     line_point=self.world_rotation_line_point,
-                #     line_direction=self.world_rotation_line_direction,
-                #     total_angle=self.world_rotation_angle,
-                #     position_step=self.world_rotation_position_step,
-                # )
-                # Points_recover.extend(rotation_path_points)
-                # Quats_recover.extend(rotation_path_quats)
+            elif self.N == 1:  # 最多下降 100 mm，接触后停止推进
+                Points_recover.extend((start + [0.0, 0.0, -0.05], start + [0.0, 0.0, -0.1]))
+                Quats_recover.extend((q0.copy(), q0.copy()))
 
-            if self.N == 1:  ##初次接触，一定要有足够的运动幅度（接触之后判断接触大致区域）
-                Points_recover.append(start.copy() + np.array([0.0, 0.0, -0.05]))
-                Points_recover.append(start.copy() + np.array([0.0, 0., -0.1]))
-                # Quats_recover.append(np.array([0.0,
-                #                                math.sin(89.99 * math.pi / 180),
-                #                                0.0,
-                #                                math.cos(89.99 * math.pi / 180)]))
-                # Quats_recover.append(np.array([0.0,
-                #                                math.sin(90.0 * math.pi / 180),
-                #                                0.0,
-                #                                math.cos(90.0 * math.pi / 180)]))
-                Quats_recover.append(q0.copy())
-                Quats_recover.append(q0.copy())
-
-            if self.N == 2:
-                probe_directions = (
-                    ('+X', np.array([1.0, 0.0, 0.0], dtype=np.float64)),
-                    ('-X', np.array([-2.0, 0.0, 0.0], dtype=np.float64)),
-                    ('+X', np.array([1.0, 0.0, 0.0], dtype=np.float64)),
-                    ('+Y', np.array([0.0, 1.0, 0.0], dtype=np.float64)),
-                    ('-Y', np.array([0.0, -2.0, 0.0], dtype=np.float64)),
-                    ('+Y', np.array([0.0, 1.0, 0.0], dtype=np.float64)),
-                    ('+Z', np.array([0.0, 0.0, 1.0], dtype=np.float64)),
-                    ('-Z', np.array([0.0, 0.0, -2.0], dtype=np.float64)),
-                )
-                if self.active_probe_start_frame is None:
-                    self.active_probe_start_frame = max(len(self.Pose) - 1, 0)
-                    self.active_probe_positions = []
-                    self.active_probe_forces = []
-                    self.active_probe_origin = start.copy()
-                    self.active_probe_motion_count = 0
-                if self.active_probe_motion_count < len(probe_directions):
-                    axis_name, axis_direction = probe_directions[self.active_probe_motion_count]
-                    Points_recover.append(
-                        start.copy() + 0.5 * self.active_probe_displacement * axis_direction)
-                    Points_recover.append(
-                        start.copy() + self.active_probe_displacement * axis_direction)
-                    self.get_logger().info(
-                        f'Active stiffness probe {axis_name}: planned displacement is 2 mm.')
-                else:
-                    return_offset = self.active_probe_origin - start
-                    if np.linalg.norm(return_offset) < 1e-6:
-                        self._estimate_active_stiffness_and_normal()
-                        self.active_probe_start_frame = None
-                        self.active_probe_origin = None
-                        self.active_probe_motion_count = 0
-                        self.initial = None
-                        self.N += 1
-                        if self.N == 3:
-                            self._start_n3_reference_collection()
-                        return
-                    Points_recover.append(start.copy() + 0.5 * return_offset)
-                    Points_recover.append(self.active_probe_origin.copy())
-                    self.get_logger().info('Active stiffness probe: returning to N=2 initial position.')
-                Quats_recover.append(q0.copy())
-                Quats_recover.append(q0.copy())
-
-            if self.N == 3: ##在判断接触类型的基础上，选定偏转方向和旋转轴，然后进行偏转，
-                self.small_rotation_sequence = (
-                    (np.deg2rad(3.0), np.array([1.0, 0.0, 0.0], dtype=np.float64)),
-                    (np.deg2rad(-3.0), np.array([1.0, 0.0, 0.0], dtype=np.float64)),
-                    (np.deg2rad(3.0), np.array([0.0, 1.0, 0.0], dtype=np.float64)),
-                    (np.deg2rad(-3.0), np.array([0.0, 1.0, 0.0], dtype=np.float64)),
-                )
-                rotation_index = min(
-                    self.contact_rotation_motion_count,
-                    len(self.small_rotation_sequence) - 1,
-                )
-                self.world_rotation_angle = self.small_rotation_sequence[rotation_index][0]
-                # self.world_rotation_line_point, self.world_rotation_line_direction = self._get_rotation_line_or_default()
-                self.world_rotation_line_point = np.array(
-                    [self.current.position.x, self.current.position.y, self.current.position.z - 0.4],
-                    dtype=np.float64)
-                self.world_rotation_line_direction = self.small_rotation_sequence[rotation_index][1]
+            elif self.N == 2: ##绕接触线旋转
+                self.world_rotation_angle, self.world_rotation_line_direction = (
+                    self.small_rotation_sequence[self.contact_rotation_motion_count])
+                self.world_rotation_line_point = start - [0.0, 0.0, 0.4]
                 self.get_logger().info(
-                    f'The rotation center is {self.world_rotation_line_point}, the direction is {self.world_rotation_line_direction}')
+                    f'N2 rotation {self.contact_rotation_motion_count + 1} around '
+                    f'{self.world_rotation_line_direction} at {self.world_rotation_line_point}')
                 rotation_path_points, rotation_path_quats = self.generate_rotation_path_points(
                     start_position=start,
                     start_quat=q0,
@@ -1203,24 +413,14 @@ class MinimumJerkPosePlanner(Node):
                 Points_recover.extend(rotation_path_points)
                 Quats_recover.extend(rotation_path_quats)
 
-                # # 第二阶段：固定第一阶段得到的末端旋转角度，令旋转轴绕其
-                # # 垂线旋转一周。仅位置随轴运动，避免扫掠过程引入末端自转。
-                # sweep_start_position = np.asarray(Points_recover[-1], dtype=np.float64)
-                # sweep_path_points, sweep_path_quats = self.generate_axis_sweep_path_points(
-                #     start_position=sweep_start_position,
-                #     base_quat=q0,
-                #     line_point=self.world_rotation_line_point,
-                #     line_direction=self.world_rotation_line_direction,
-                #     sweep_angle=self.world_rotation_axis_sweep_angle,
-                #     position_step=self.world_rotation_axis_sweep_step,
-                #     fixed_rotation_angle=self.world_rotation_angle,
-                # )
-                # Points_recover.extend(sweep_path_points)
-                # Quats_recover.extend(sweep_path_quats)
-                # self.get_logger().info(
-                #     f'Rotating the reference axis around perpendicular {self.world_rotation_axis_sweep_angle:.3f} rad')
-            if self.N > 3:
-                self.get_logger().info('End the trajectory!')
+            elif self.N == 3:
+                delta = np.r_[self.n3_displacement_xy, 0.0]
+                Points_recover.extend((start + 0.5 * delta, start + delta))
+                Quats_recover.extend((q0.copy(), q0.copy()))
+                self.get_logger().info(f'N3 horizontal travel (m): {delta}')
+
+            else:
+                return
             if len(Points_recover) != len(Quats_recover):
                 self.get_logger().error(
                     f'Invalid trajectory: {len(Points_recover)} points but {len(Quats_recover)} orientations.')
@@ -1230,28 +430,13 @@ class MinimumJerkPosePlanner(Node):
                 self.total_time += max(np.linalg.norm(Points_recover[j + 1] - Points_recover[j]) / self.velocity,
                                        quat_angle / self.rotation_w)
 
-            if Points_recover is not None:
-                print(f'current_pose = {self.current}')
-                # ===== 新增: 等待键盘输入 'q' 才继续 =====
-                if self.active_probe_motion_count == 0:
-                    self.get_logger().info("Press 'q' and Enter to continue...")
-                    while True:
-                        user_in = input()
-                        if user_in == 'q':
-                            break
-                        else:
-                            print("无效输入，请输入 'q' 或 'w'")
-                self.X, self.Y, self.Z, self.Q = M.path_smoothing(Path_points=Points_recover, Path_quats=Quats_recover,
-                                                                  t_final=self.total_time,
-                                                                  freq=self.freq)  ##轨迹使用二次B样条曲线进行平滑处理
-                self._trajectory_command_position = None
-                self._trajectory_velocity[:] = 0.0
-                self.admittance_displacement[:] = 0.0
-                self.admittance_velocity[:] = 0.0
-                self.get_logger().info(f"Q.shape={self.Q.shape}")
-                self.get_logger().info("path_points get !")
-            else:
-                self.get_logger().info("the path is not found!!")
+            self.get_logger().info(f"N={self.N}. Press 'q' and Enter to continue...")
+            while input().strip() != 'q':
+                self.get_logger().info("Press 'q' and Enter to continue...")
+            self.X, self.Y, self.Z, self.Q = M.path_smoothing(
+                Path_points=Points_recover, Path_quats=Quats_recover,
+                t_final=self.total_time, freq=self.freq)
+            self._reset_motion()
 
     def _smooth_trajectory_position(self, desired_position):
         """Limit commanded Cartesian velocity and acceleration between cycles."""
@@ -1294,73 +479,10 @@ class MinimumJerkPosePlanner(Node):
         self.admittance_velocity += acceleration * dt
 
         velocity_limits = np.array([0.001, 0.001, 0.001, 0.03, 0.03, 0.03])
-        # displacement_limits = np.array([0.01, 0.01, 0.008, 0.12, 0.12, 0.12])
         self.admittance_velocity = np.clip(
             self.admittance_velocity, -velocity_limits, velocity_limits)
         self.admittance_displacement += self.admittance_velocity * dt
-        # self.admittance_displacement = np.clip(
-        #     self.admittance_displacement, -displacement_limits, displacement_limits)
         return self.admittance_displacement.copy()
-
-    def _reset_admittance_state(self):
-        self.admittance_displacement[:] = 0.0
-        self.admittance_velocity[:] = 0.0
-
-    def _update_contact_safety(self, f_vec, r_vec):
-        """Update friction margin and tactile slip state without filtering."""
-        planned_direction = np.asarray(self.v_vec, dtype=float) if self.v_vec is not None else np.zeros(3)
-        self._tangent_direction[:] = 0.0
-        if self.estimated_contact_normal is not None:
-            normal = np.asarray(self.estimated_contact_normal, dtype=float)
-            normal_norm = np.linalg.norm(normal)
-            if normal_norm > 1e-9 and np.all(np.isfinite(normal)) and np.all(np.isfinite(planned_direction)):
-                normal = normal / normal_norm
-                tangent = planned_direction - np.dot(planned_direction, normal) * normal
-                tangent_norm = np.linalg.norm(tangent)
-                if tangent_norm > 1e-9:
-                    self._tangent_direction = tangent / tangent_norm
-                    tangent_force = abs(float(np.dot(f_vec, self._tangent_direction)))
-                    normal_force = abs(float(np.dot(f_vec, normal)))
-                else:
-                    normal_force = 0.0
-            else:
-                normal_force = 0.0
-        else:
-            normal_force = 0.0
-
-        if np.linalg.norm(self._tangent_direction) > 0.0 and np.all(np.isfinite(f_vec)):
-            if normal_force > 0.1:
-                observed_mu = tangent_force / normal_force
-                self._friction_samples.append(observed_mu)
-                self._friction_samples = self._friction_samples[-5:]
-                self.friction_coefficient = float(np.mean(self._friction_samples))
-            friction_margin = tangent_force / max(
-                self.friction_safety_factor * self.friction_coefficient * normal_force, 1e-6)
-        else:
-            friction_margin = 0.0
-
-        tactile_slip = False
-        if len(self.Force_dis_left) >= 2 and len(self.Force_dis_right) >= 2:
-            try:
-                left_features = compute_side_features(
-                    np.asarray(self.Force_dis_left[-2:], dtype=float),
-                    np.asarray(self.Position_left[-2:], dtype=float))
-                right_features = compute_side_features(
-                    np.asarray(self.Force_dis_right[-2:], dtype=float),
-                    np.asarray(self.Position_right[-2:], dtype=float))
-                feature_values = np.array([
-                    left_features["distribution_change"][-1] + right_features["distribution_change"][-1],
-                    left_features["center_shift"][-1] + right_features["center_shift"][-1],
-                    left_features["ratio_change"][-1] + right_features["ratio_change"][-1],
-                    left_features["resultant_change"][-1] + right_features["resultant_change"][-1],
-                ], dtype=float)
-                feature_score = np.max(feature_values / np.array([0.15, 2.0, 0.2, 0.3]))
-                tactile_slip = bool(feature_score > 3.0)
-            except (ValueError, IndexError, TypeError):
-                feature_score = 0.0
-        else:
-            feature_score = 0.0
-        self._tactile_feature_score = float(feature_score)
 
     @staticmethod
     def _apply_orientation_offset(base_quat, delta_quat):
@@ -1376,197 +498,325 @@ class MinimumJerkPosePlanner(Node):
         delta_quat /= np.linalg.norm(delta_quat)
         return (R.from_quat(delta_quat) * R.from_quat(base_quat)).as_quat()
 
-    def _update_contact_region(self, f_vec, r_vec):
-        """以主受力轴近似单点接触；力矩单位 N·mm，物体轴与夹爪轴一致。"""
-        if self.N != 1:
+    def _note_sample(self, name):
+        self._input_times[name] = time.monotonic()
+
+    def _reset_motion(self):
+        self._trajectory_command_position = None
+        self._trajectory_velocity.fill(0.0)
+        self.admittance_displacement.fill(0.0)
+        self.admittance_velocity.fill(0.0)
+
+    def _reset_force_control(self):
+        self.force_control_flag = False
+        self.force_above_flag = False
+        self.moment_above_flag = False
+        self.force_pid_previous_error.fill(0.0)
+        self._adjustment_started = None
+
+    def _finish_trajectory(self, next_stage):
+        self.initial = None
+        self.total_time = 0.0
+        self.n_now = 0
+        self.X, self.Y, self.Z, self.Q = None, None, None, None
+        self._reset_motion()
+        self._reset_force_control()
+        self.force_inside_flag = False
+        self.N = next_stage
+
+    def _pid_velocity(self, axis, error):
+        """沿用原 PID 的 P、D 增益和限速，返回 m/s，各轴互不串扰。"""
+        derivative = (error - self.force_pid_previous_error[axis]) * self.freq
+        self.force_pid_previous_error[axis] = error
+        velocity = 0.0035 * error + 0.001 * derivative
+        # 卸力时微分项可能瞬间反向，超限期间禁止继续向受阻方向施力。
+        if self.N in (1, 3) and velocity * error <= 0.0:
+            velocity = 0.0035 * error
+        return float(np.clip(velocity, -0.0035, 0.0035))
+
+    def _adjustment_timed_out(self):
+        now = time.monotonic()
+        if self._adjustment_started is None:
+            self._adjustment_started = now
+        if now - self._adjustment_started < self._rotation_config.wrench_recovery_timeout:
+            return False
+        self.get_logger().warning(f'N{self.N} adjustment timeout. Holding pose.', throttle_duration_sec=1.0)
+        return True
+
+    def _adjust_z(self, force, moment, *, allow_motion=True):
+        """原力/力矩恢复区间。调力时始终检查当前载荷，避免旧力矩误差压过已超限的力。"""
+        # 失压时力矩也可能为零，先恢复纵向支持力。
+        if self.N != 0 and moment < 40.0 and (force <= 0.5 or self.force_above_flag and moment <= 0.05):
+            self.force_above_flag = True
+            self.moment_above_flag = False
+        if self.moment_above_flag:
+            restored = 18.0 < moment < 22.0 and 0.7 < force < 2.0
+        else:
+            restored = 0.5 < moment < 40.0 and 2.0 < force < 2.5
+        if restored:
+            self.force_above_flag = self.moment_above_flag = False
+            self.force_pid_previous_error[2] = 0.0
             return
-        if not self.contact_active:
-            self._contact_region_samples.clear()
-            self._contact_region_stable_count = 0
-            self.contact_region = None
-            self.contact_region_candidates = []
-            if self.v_vec is not None and np.linalg.norm(self.v_vec) > 1e-9:
-                self._contact_approach_velocity = np.asarray(self.v_vec, dtype=float).copy()
+
+        if allow_motion:
+            error = self._vertical_error(force, moment)
+            dz = self._pid_velocity(2, error) / self.freq
+            if self.N == 1:
+                # 短暂接触后失压，调力也不得突破本次下降的终点。
+                dz = max(dz, min(0.0, self.Z[-1] - self.cmd.position.z))
+            self.cmd.position.z += dz
+
+    def _vertical_error(self, force, moment):
+        error = force - 2.1 if self.force_above_flag else 0.0
+        if self.moment_above_flag:
+            error += 0.3 * (moment - 19.0)
+        if self.N in (0, 2):
+            return error
+        # 力矩已回到目标区间，但支持力仍不满足力矩恢复条件时，继续调节支持力。
+        if self.moment_above_flag and 18.0 < moment < 22.0 and 0.5 < force < 10.0:
+            return force - 1.35
+        if force >= 10.0 or moment >= 40.0:
+            return max(error, force - 2.1, 0.3 * (moment - 19.0))
+        if force <= 0.5:
+            return force - 2.1
+        return error
+
+    def _update_contact_region(self, force, moment):
+        """用连续两个稳定窗口估计夹爪坐标系下的接触区域，力矩单位为 N·mm。"""
+        samples = self._contact_region_samples
+        required_frames = self._contact_region_window + 1
+        samples.append(np.concatenate((force, moment)))
+        del samples[:-required_frames]
+        if len(samples) < required_frames:
             return
-        wrench = np.concatenate((f_vec, r_vec))
-        if (not np.all(np.isfinite(wrench)) or
-                not (0.5 < np.linalg.norm(f_vec) < 10.0 and np.linalg.norm(r_vec) < 40.0)):
-            self._contact_region_samples.clear()
-            self._contact_region_stable_count = 0
-            self.contact_region = None
-            self.contact_region_candidates = []
+
+        self.contact_region = None
+        self.contact_region_candidates = []
+        wrenches = np.asarray(samples)
+        force_norms = np.linalg.norm(wrenches[:, :3], axis=1)
+        moment_norms = np.linalg.norm(wrenches[:, 3:], axis=1)
+        if not (np.isfinite(wrenches).all() and np.all((0.5 < force_norms) & (force_norms < 10.0))
+                and np.all(wrenches[:, 2] > 0.5) and np.all(moment_norms < 40.0)):
             return
-        self._contact_region_samples.append(wrench)
-        self._contact_region_samples = self._contact_region_samples[-200:]
-        if len(self._contact_region_samples) < 200:
-            return
-        samples = np.asarray(self._contact_region_samples)
-        first_half, second_half = np.split(samples, 2)
-        mean_change = np.abs(np.mean(second_half, axis=0) - np.mean(first_half, axis=0))
-        std_change = np.abs(np.std(second_half, axis=0) - np.std(first_half, axis=0))
+
         mean_tolerance = np.array([0.2, 0.2, 0.2, 2.0, 2.0, 2.0])
         std_tolerance = np.array([0.2, 0.2, 0.2, 1.0, 1.0, 1.0])
-        if np.any(mean_change > mean_tolerance) or np.any(std_change > std_tolerance):
-            self._contact_region_stable_count = 0
-            self.contact_region = None
-            self.contact_region_candidates = []
-            return
-        self._contact_region_stable_count = min(self._contact_region_stable_count + 1, 2)
-        if self._contact_region_stable_count < 2:
-            return
-        force, torque = np.mean(samples, axis=0).reshape(2, 3)
-        velocity = self.v_vec if self.v_vec is not None else self._contact_approach_velocity
-        if velocity is None or np.linalg.norm(velocity) <= 1e-9:
-            self.contact_region = None
-            self.contact_region_candidates = []
-            return
-        orientation = self.current.orientation
-        local_velocity = R.from_quat([
-            orientation.x, orientation.y, orientation.z, orientation.w
-        ]).inv().apply(np.asarray(velocity, dtype=float))
-        normal_axis = int(np.argmax(np.abs(local_velocity)))
+        for window in (wrenches[:-1], wrenches[1:]):
+            first_half, second_half = np.split(window, 2)
+            mean_change = np.abs(second_half.mean(axis=0) - first_half.mean(axis=0))
+            std_change = np.abs(second_half.std(axis=0) - first_half.std(axis=0))
+            if np.any(mean_change > mean_tolerance) or np.any(std_change > std_tolerance):
+                return
+
+        force, moment = wrenches[1:].mean(axis=0).reshape(2, 3)
+        force_to_pose_axes = np.array([-1.0, 1.0, -1.0])
+        force *= force_to_pose_axes
+        moment *= force_to_pose_axes
+        approach = R.from_quat(self.Quat[-1]).inv().apply([0.0, 0.0, -1.0])
+        normal_axis = int(np.argmax(np.abs(approach)))
         normal_force = np.zeros(3)
         normal_force[normal_axis] = force[normal_axis]
         if (abs(force[normal_axis]) < 1.5 * np.linalg.norm(force - normal_force)
-                or local_velocity[normal_axis] * force[normal_axis] >= 0.0):
-            self.contact_region = None
-            self.contact_region_candidates = []
+                or approach[normal_axis] * force[normal_axis] >= 0.0):
             return
-        signs = np.zeros(3, dtype=int)
-        transverse_position = np.cross(normal_force, torque) / np.dot(normal_force, normal_force)
-        signs = np.where(np.abs(transverse_position) > 1.0,
-                         np.sign(transverse_position), 0).astype(int)
-        signs[normal_axis] = int(np.sign(local_velocity[normal_axis]))
-        candidates = [
-            '/'.join(('+' if sign > 0 else '-') + axis
-                     for sign, axis in zip(octant, 'XYZ'))
+
+        transverse_position = np.cross(normal_force, moment) / np.dot(normal_force, normal_force)
+        signs = np.where(np.abs(transverse_position) > 1.0, np.sign(transverse_position), 0).astype(int)
+        signs[normal_axis] = int(np.sign(approach[normal_axis]))
+        self.contact_region_candidates = [
+            '/'.join(('+' if sign > 0 else '-') + axis for sign, axis in zip(octant, 'XYZ'))
             for octant in ((sx, sy, sz) for sx in (-1, 1) for sy in (-1, 1) for sz in (-1, 1))
             if all(known == 0 or known == sign for known, sign in zip(signs, octant))
         ]
-        if candidates != self.contact_region_candidates:
-            self.get_logger().info(f'Contact region candidates (object frame): {candidates}')
-        self.contact_region_candidates = candidates
-        self.contact_region = candidates[0] if len(candidates) == 1 else None
+        if len(self.contact_region_candidates) == 1:
+            self.contact_region = self.contact_region_candidates[0]
 
-    def _estimate_active_stiffness_and_normal(self):
-        """Estimate contact stiffness and normal from the completed six-axis probe."""
-        positions = np.asarray(self.active_probe_positions, dtype=float).reshape(-1, 3)
-        forces = np.asarray(self.active_probe_forces, dtype=float).reshape(-1, 3)
-        if len(positions) < 8 or len(forces) != len(positions):
-            self.get_logger().warning('Not enough active-probe samples for stiffness estimation.')
+    def _collect_rotation_reference(self, force, normal_known=True):
+        """取初次纵向接触的稳定合力方向作为偏转初值，不假设已知平面法向。"""
+        samples = self._rotation_reference_samples
+        samples.append(force.copy())
+        del samples[:-self._rotation_reference_count]
+        if (len(samples) < self._rotation_reference_count
+                or len(self._contact_region_samples) <= self._contact_region_window):
             return
-        baseline_position = positions[0]
-        baseline_force = forces[0]
-        displacement = positions - baseline_position
-        force_change = forces - baseline_force
-        valid = np.all(np.isfinite(displacement), axis=1) & np.all(np.isfinite(force_change), axis=1)
-        valid &= np.linalg.norm(displacement, axis=1) > 1e-6
-        if np.count_nonzero(valid) < 6:
-            self.get_logger().warning('Active-probe displacement is insufficient for stiffness estimation.')
+        forces = np.asarray(samples)
+        if np.any(np.std(forces, axis=0) >= 0.1):
             return
-        displacement = displacement[valid]
-        force_change = force_change[valid]
-        if np.linalg.matrix_rank(displacement) < 3:
-            self.get_logger().warning('Active-probe displacement does not span three axes.')
-            return
-        stiffness = np.linalg.lstsq(displacement, force_change, rcond=None)[0].T
-        stiffness = 0.5 * (stiffness + stiffness.T)
-        eigenvalues, eigenvectors = np.linalg.eigh(-stiffness) ##力和位移呈负相关
-        eigenvalues = np.maximum(eigenvalues, 0.0)
-        stiffness = (eigenvectors * eigenvalues) @ eigenvectors.T
-        if eigenvalues[-1] <= 1e-6:
-            self.get_logger().warning('Active-probe stiffness is not observable.')
-            return
-        normal = eigenvectors[:, int(np.argmax(eigenvalues))]
-        mean_force = np.mean(forces[valid], axis=0)
-        if np.linalg.norm(mean_force) > 1e-9 and np.dot(normal, mean_force) < 0.0:
-            normal = -normal
-        self.active_contact_stiffness = stiffness
-        self.estimated_contact_normal = normal / max(np.linalg.norm(normal), 1e-12)
+        mean_force = forces.mean(axis=0)
+        if normal_known:
+            self.estimated_contact_normal = np.array([0.08598544, -0.01797746, 0.99613419], dtype=float)
+        else:
+            self.estimated_contact_normal = mean_force / np.linalg.norm(mean_force)
+        normal_forces = forces @ self.estimated_contact_normal
+        tangential = forces - normal_forces[:, None] * self.estimated_contact_normal
+        self._normal_reference = float(normal_forces.mean())
+        self._tangent_reference = float(np.linalg.norm(tangential, axis=1).mean())
+        self._reference_rotation = R.from_quat(self.Quat[-1])
         self.get_logger().info(
-            f'Active stiffness={np.diag(stiffness)}, contact normal={self.estimated_contact_normal}')
+            f'N1 stable contact: n={self.estimated_contact_normal}, '
+            f'Fn={self._normal_reference:.3f} N, Ft={self._tangent_reference:.3f} N, '
+            f'contact region candidates (gripper frame)={self.contact_region_candidates}')
+        self._finish_trajectory(2)
 
-    def _start_n3_reference_collection(self):
-        self.n3_reference_force_samples = []
-        self.n3_reference_normal_force = None
-        self.n3_reference_tangent_force = None
-        self.n3_reference_ready = False
+    def _follow_path(self):
+        """N0 原轨迹和 N1 初触前的下降轨迹。"""
+        k = self.n_now
+        target = np.array([self.X[k], self.Y[k], self.Z[k]])
+        self.n_now += 1
+        orientation = self.Q[k]
+        if self.N == 0 and self.contact_active:
+            target[:2] += self.admittance_displacement[:2]
+            target[2] = self.cmd.position.z + self.admittance_velocity[2] / self.freq
+            orientation = self._apply_orientation_offset(
+                orientation, R.from_rotvec(self.admittance_displacement[3:]).as_quat())
+        position = self._smooth_trajectory_position(target)
+        if self.N == 1:
+            position[2] = max(position[2], self.Z[-1])
+        self.cmd.position.x, self.cmd.position.y, self.cmd.position.z = position
+        self.cmd.orientation.x, self.cmd.orientation.y, self.cmd.orientation.z, self.cmd.orientation.w = orientation
 
-    def _collect_n3_reference_sample(self, force, in_target_range):
-        if self.n3_reference_ready:
-            return True
-        if (not self.contact_active or not in_target_range
-                or self.estimated_contact_normal is None):
-            self.n3_reference_force_samples.clear()
-            return False
-        force = np.asarray(force, dtype=float).reshape(3)
-        normal = np.asarray(self.estimated_contact_normal, dtype=float).reshape(3)
-        normal_norm = np.linalg.norm(normal)
-        if (not np.all(np.isfinite(force)) or not np.all(np.isfinite(normal))
-                or normal_norm < 1.0e-9):
-            self.n3_reference_force_samples.clear()
-            return False
-        normal = normal / normal_norm
-        self.n3_reference_force_samples.append(force.copy())
-        del self.n3_reference_force_samples[:-self.n3_reference_sample_count]
-        if len(self.n3_reference_force_samples) < self.n3_reference_sample_count:
-            return False
-        samples = np.asarray(self.n3_reference_force_samples, dtype=float)
-        if np.any(np.std(samples, axis=0) >= 0.1):
-            return False
-        normal_forces = samples @ normal
-        tangent_forces = np.linalg.norm(samples - normal_forces[:, None] * normal, axis=1)
-        self.n3_reference_normal_force = float(np.mean(normal_forces))
-        self.n3_reference_tangent_force = float(np.mean(tangent_forces))
-        self.n3_reference_ready = True
-        self.get_logger().info(
-            f'N3 reference wrench collected from {len(samples)} stable frames: '
-            f'f_n0={self.n3_reference_normal_force:.6f}N, '
-            f'f_t0={self.n3_reference_tangent_force:.6f}N')
-        return True
+    def _publish_initial(self, force, moment, mean_force, mean_moment):
+        """N0 保留原始运动、接触导纳和力/力矩门限。"""
+        if self.force_control_flag:
+            self.admittance_displacement.fill(0.0)
+            self.admittance_velocity.fill(0.0)
+            self._adjust_z(mean_force, mean_moment)
+            if not (self.force_above_flag or self.moment_above_flag):
+                self._reset_force_control()
+            return
+        if self.n_now >= len(self.X):
+            self.contact_active = False
+            self._finish_trajectory(1)
+            return
+        if self.contact_active:
+            self._update_admittance(force, moment)
+        force_ok = 0.5 < mean_force < 10.0
+        moment_ok = 0.05 < mean_moment < 40.0
+        if force_ok and moment_ok:
+            if not self.contact_active:
+                self.contact_active = True
+        elif self.contact_active or mean_force > 11.0 or mean_moment > 50.0:
+            self.force_control_flag = True
+            self.force_above_flag = not force_ok
+            self.moment_above_flag = not moment_ok
+        self._follow_path()
 
+    def _publish_approach(self, force, moment, mean_force, mean_moment):
+        """N1 只在有纵向支撑时采集偏转参考。未接触走完行程则保持当前位置。"""
+        if not self.contact_active:
+            if force[2] > 0.5:
+                self.contact_active = True
+                self._reset_motion()
+                self._contact_frames = 0
+                self.get_logger().info('N1 plane contact. Holding XY and collecting reference.')
+            elif np.linalg.norm(force) > 11.0 or np.linalg.norm(moment) > 50.0:
+                self.get_logger().warning('N1 stopped: wrench limit before contact.', throttle_duration_sec=1.0)
+                return
+            elif self.n_now < len(self.X):
+                self._follow_path()
+                return
+            else:
+                self.get_logger().warning('N1 descent ended without contact.', throttle_duration_sec=1.0)
+                return
 
-    def _n3_note_sample(self, name):
-        if self.N == 3:
-            if not hasattr(self, '_n3_input_times'):
-                self._n3_input_times = {}
-            self._n3_input_times[name] = time.monotonic()
+        stamps = (self._input_times['Fr_l'], self._input_times['Fr_r'])
+        if any(t <= old for t, old in zip(stamps, self._reference_stamps)):
+            return
+        self._reference_stamps = stamps
+        self._contact_frames += 1
+        force_norm = np.linalg.norm(force)
+        moment_norm = np.linalg.norm(moment)
+        # 初触后的均值窗口还含有空载帧，先保持当前位置，超载则立即调力。
+        if self._contact_frames < self.window_size:
+            if 0.5 < force[2] and force_norm < 10.0 and moment_norm < 40.0:
+                return
+            mean_force, mean_moment = force_norm, moment_norm
+        if self._contact_frames == self.window_size and not 2.1 < mean_force < 2.5:
+            self.force_above_flag = True
+        if force_norm > 11.0 or force[2] <= 0.5:
+            mean_force = force[2] if force[2] <= 0.5 else force_norm
+        if moment_norm > 50.0:
+            mean_moment = moment_norm
+        self.force_above_flag |= not 0.5 < mean_force < 10.0
+        self.moment_above_flag |= not 0.05 < mean_moment < 40.0
+        if self.force_above_flag or self.moment_above_flag:
+            self._rotation_reference_samples.clear()
+            self._contact_region_samples.clear()
+            self.force_control_flag = True
+            self._adjust_z(mean_force, mean_moment, allow_motion=not self._adjustment_timed_out())
+            return
+        if self.force_control_flag:
+            self._reset_force_control()
+        self._update_contact_region(force, moment)
+        self._collect_rotation_reference(force)
 
-    def _apply_n3_wrench_recovery_pid(self, controller, position):
-        status = controller.status
-        if not getattr(self, '_n3_pid_recovery_active', False):
-            self.force_pid_integral = 0.0
-            self.force_pid_previous_error = 0.0
-            self.force_pid_cycles = 0
-            self.force_above_flag = (status['normal_force'] <= 0.1
-                                     or not 0.5 < status['force_norm'] < 10.0)
-            self.moment_above_flag = not 0.05 < status['moment_norm'] < 40.0
-        self._n3_pid_recovery_active = True
-        self.force_control_flag = True
-        error = 0.0
-        if self.force_above_flag:
-            error += status['force_norm'] - 2.3
-        if self.moment_above_flag:
-            error += 0.3 * (status['moment_norm'] - 19.0)
-        self.force_pid_integral = np.clip(
-            self.force_pid_integral + error / self.freq, -0.05, 0.05)
-        derivative = (error - self.force_pid_previous_error) * self.freq
-        self.force_pid_previous_error = error
-        correction = float(np.clip(0.0035 * error + 0.001 * derivative, -0.0035, 0.0035))
-        command_position = position.copy()
-        command_position[2] += correction / self.freq
-        self.z_delta += correction / self.freq
-        controller.command_position = command_position.copy()
-        controller.previous_velocity[:] = 0.0
-        controller.previous_velocity[2] = correction
-        status.update(command_velocity=controller.previous_velocity.copy(),
-                      linear_speed=abs(correction), pid_error=error, pid_correction=correction)
-        self.get_logger().info(
-            f'Contact force adjustment: error={error:.4f}, correction={correction:.6f}')
-        return command_position
+    def _publish_horizontal(self, force, moment, mean_force, mean_moment):
+        """N3 横向保持接触。触发调力后，恢复则进入 N4，超时则保持位姿。"""
+        # 与偏转优化器的力坐标约定一致，使用偏转开始前的固定轴。
+        if not self.contact_active:
+            return
+        relative = R.from_quat(self.Quat[-1]) * self._reference_rotation.inv()
+        bias = np.array([self.f_x_mean, self.f_y_mean, self.f_z_mean])
+        force = relative.apply(force + bias) - bias
+        over_xy = np.abs(force[:2]) > self.n3_force_limit_xy
+        xy_over_limit = over_xy.any()
+        if np.linalg.norm(moment) > 50.0:
+            mean_moment = np.linalg.norm(moment)
+        force_in_range = 0.5 < force[2] < 10.0 and 0.5 < mean_force < 10.0
+        self.force_above_flag |= not force_in_range
+        self.moment_above_flag |= not 0.05 < mean_moment < 40.0
+        k = self.n_now
+        current_xy = self.Pose[-1][:2]
+        if not self.force_control_flag and (xy_over_limit or self.force_above_flag or self.moment_above_flag):
+            self.force_control_flag = True
+            self._reset_motion()
+            self.get_logger().info(f'N3 paused at {k}, force={force}, moment={mean_moment:.2f}')
 
-    def _record_n3_lever_arm_sample(self, quat):
-        segment = self._n3_lever_arm_segments[-1]
+        if self.force_control_flag:
+            if self._adjustment_timed_out():
+                return
+            if self.force_above_flag or self.moment_above_flag:
+                self._adjust_z(force[2], mean_moment)
+            elif xy_over_limit:
+                self._update_admittance(force, moment)
+                self.cmd.position.z += self.admittance_velocity[2] / self.freq
+
+            if force_in_range and not (xy_over_limit or self.force_above_flag or self.moment_above_flag):
+                self.get_logger().info(
+                    f'N3 adjustment complete at {k}. Entering N4. '
+                    f'force={force} N, mean_moment={mean_moment:.2f} N·mm, position={self.Pose[-1]} m')
+                self._finish_trajectory(4)
+                return
+
+            # 参考 node_10，只有超限的横向轴在实测位置上叠加修正速度 / 频率。
+            for axis, field, target in ((0, 'x', 0.05), (1, 'y', 0.1)):
+                if over_xy[axis]:
+                    velocity = self._pid_velocity(axis, force[axis] - target)
+                    setattr(self.cmd.position, field, current_xy[axis] + velocity / self.freq)
+                else:
+                    self.force_pid_previous_error[axis] = 0.0
+            return
+
+        self._update_admittance(force, moment)
+        self.cmd.position.z += self.admittance_velocity[2] / self.freq
+        target_xy = np.array([self.X[k], self.Y[k]])
+        # 每周期限制横向步长，实测位置到达终点后再结束。
+        error = target_xy - current_xy
+        distance = np.linalg.norm(error)
+        step = self.velocity / self.freq
+        if distance > step:
+            error *= step / distance
+        self.cmd.position.x, self.cmd.position.y = current_xy + error
+        self.cmd.orientation.x, self.cmd.orientation.y, self.cmd.orientation.z, self.cmd.orientation.w = self.Q[k]
+        if k == len(self.X) - 1:
+            if distance <= 0.25 * step:
+                self.get_logger().info('N3 horizontal motion complete.')
+                self._finish_trajectory(4)
+        elif distance <= 2.0 * step:
+            self.n_now += 1
+
+    def _record_rotation_lever_arm_sample(self, quat):
+        segment = self._rotation_lever_arm_segments[-1]
         force = np.zeros(3)
         moment = np.zeros(3)
         clouds = []
@@ -1580,7 +830,7 @@ class MinimumJerkPosePlanner(Node):
             clouds.append(positions[indices])
         segment['samples'].append((force, moment, np.vstack(clouds), quat.copy()))
 
-    def _report_n3_lever_arm_fits(self, segments):
+    def _report_rotation_lever_arm_fits(self, segments):
         from scipy.optimize import least_squares
 
         def rigid_fit(source, target):
@@ -1652,59 +902,44 @@ class MinimumJerkPosePlanner(Node):
             except (ValueError, np.linalg.LinAlgError) as exc:
                 self.get_logger().warning(prefix + f'拟合不可用：{exc}）')
 
-    def _publish_n3_optimized(self, force, moment, force_control=False,
-                              wrench_in_target=None):
-        if self.X is None:
-            self.As_planner()
-            return
-        controller = getattr(self, '_n3_optimizer', None)
-        position = np.array([self.current.position.x, self.current.position.y, self.current.position.z])
-        quat = np.array([self.current.orientation.x, self.current.orientation.y,
-                         self.current.orientation.z, self.current.orientation.w])
-        names = ('P_l', 'P_r', 'Fr_l', 'Fr_r', 'F_l', 'F_r', 'pose')
-        arrivals = getattr(self, '_n3_input_times', {})
-        sensor_times = tuple(arrivals.get(name, -np.inf) for name in names)
-        config = N3ContactConfig(linear_speed=self.velocity, angular_speed=self.rotation_w)
-        if self.mu_safe is None:
-            self.mu_safe = 1.2 * (max(0.0, abs(self.n3_reference_tangent_force)) / max(1.0e-9, abs(self.n3_reference_normal_force)))
-        
+    def _publish_rotation_optimized(self, force, moment, in_target_range):
+        """N2 沿用原偏转优化器及四段轨迹，保留其接触、时效和摩擦约束。"""
+        config = self._rotation_config
+        position, quat = self.Pose[-1], self.Quat[-1]
+        sensor_times = tuple(self._input_times.get(k, -np.inf) for k in ROTATION_INPUTS)
+        controller = self._rotation_optimizer
         if controller is None:
             if not self.contact_active or time.monotonic() - min(sensor_times) > config.sensor_timeout:
-                if self.i % 100 == 0:
-                    self.get_logger().warning('N3 waiting for active contact and fresh sensors.')
                 return
-            self._n3_marker_indices = [
-                np.argsort(np.linalg.norm(values, axis=1))[-min(50, len(values)):]
-                for values in (self.F_l, self.F_r)
+            self._rotation_marker_indices = [
+                np.argsort(np.linalg.norm(values, axis=1))[-50:] for values in (self.F_l, self.F_r)
             ]
         clouds = [
             ((rotation @ np.asarray(points)[indices].T).T + translation) / 1000.0
             for points, indices, rotation, translation in zip(
-                (self.P_l, self.P_r), self._n3_marker_indices,
+                (self.P_l, self.P_r), self._rotation_marker_indices,
                 (ROTATION_LEFT_GT, ROTATION_RIGHT_GT), (TRANS_LEFT_GT, TRANS_RIGHT_GT))
         ]
         if controller is None:
+            # 仅下降时无法辨识三维 K，用原优化器的各向同性回退值。
+            # 平均力定向后切向参考可能为零，须为摩擦约束保留力余量。
+            mu_safe = max(config.mu_floor,
+                          (1.2 * self._tangent_reference + config.force_reserve) / self._normal_reference)
             try:
                 controller = N3ContactOptimizer(
                     position, quat, clouds, config,
                     force_bias=np.array([self.f_x_mean, self.f_y_mean, self.f_z_mean]),
-                    normal=self.estimated_contact_normal,
-                    stiffness=self.active_contact_stiffness,
-                    normal_force_reference=self.n3_reference_normal_force,
-                    tangent_force_reference=self.n3_reference_tangent_force,
-                    mu_safe=self.mu_safe)
+                    normal=self.estimated_contact_normal, stiffness=None,
+                    normal_force_reference=self._normal_reference,
+                    tangent_force_reference=self._tangent_reference, mu_safe=mu_safe)
             except (ValueError, np.linalg.LinAlgError) as exc:
-                if self.i % 100 == 0:
-                    self.get_logger().error(f'N3 initialization stopped: {exc}')
+                self.get_logger().error(f'N2 initialization stopped: {exc}', throttle_duration_sec=1.0)
                 return
-            self._n3_optimizer = controller
-            self._n3_trajectory = None
-        if self._n3_trajectory is not self.X:
+            self._rotation_optimizer = controller
+        if self._rotation_trajectory is not self.X:
             controller.start_segment()
-            self._n3_trajectory = self.X
-            if self.contact_rotation_motion_count == 0:
-                self._n3_lever_arm_segments = []
-            self._n3_lever_arm_segments.append({
+            self._rotation_trajectory = self.X
+            self._rotation_lever_arm_segments.append({
                 'axis': int(np.argmax(np.abs(self.world_rotation_line_direction))),
                 'angle': self.world_rotation_angle,
                 'samples': [],
@@ -1715,137 +950,82 @@ class MinimumJerkPosePlanner(Node):
                 ],
                 'frame_count': 0,
             })
-            self._record_n3_lever_arm_sample(quat)
-        if self.n_now < len(self.X):
-            target_position = np.array([self.X[self.n_now], self.Y[self.n_now], self.Z[self.n_now]])
-            command_position, command_quat, advance = controller.step(
-                position, quat, force, moment, target_position, self.Q[self.n_now],
-                self.world_rotation_line_point, clouds, sensor_times, self.contact_active,
-                final_point=self.n_now == len(self.X) - 1,
-                force_control=force_control,
-                wrench_in_target=wrench_in_target)
-            self.mu_safe = float(controller.mu_safe)
-            if advance:
-                segment = self._n3_lever_arm_segments[-1]
-                segment['frame_count'] += 1
-                if segment['frame_count'] % 5 == 0:
-                    previous_quat = segment['samples'][-1][3]
-                    if (R.from_quat(quat) * R.from_quat(previous_quat).inv()).magnitude() > 1e-6:
-                        self._record_n3_lever_arm_sample(quat)
-            if (controller.status.get('mode') == 'recovery'
-                    and controller.status.get('pid_recovery', False)):
-                command_position = self._apply_n3_wrench_recovery_pid(controller, position)
-            elif (getattr(self, '_n3_pid_recovery_active', False)
-                  and controller.wrench_recovery_started_at is None):
-                self._n3_pid_recovery_active = False
-                self.force_control_flag = False
-                self.force_above_flag = False
-                self.moment_above_flag = False
-                self.force_pid_integral = 0.0
-                self.force_pid_previous_error = 0.0
-                self.force_pid_cycles = 0
-            self.cmd.position.x, self.cmd.position.y, self.cmd.position.z = command_position
-            self.cmd.orientation.x, self.cmd.orientation.y, self.cmd.orientation.z, self.cmd.orientation.w = command_quat
-            self.v_vec = controller.previous_velocity[:3].copy()
-            self.n3_optimization_status = controller.status.copy()
-            self.friction_coefficient = float(
-                controller.status.get('mu_max_estimate', self.friction_coefficient))
-            self._friction_samples = list(controller.force_ratios)
-            reason = controller.status.get('reason', '')
-            if self.i % 75 == 0 or reason != getattr(self, '_n3_last_reason', ''):
-                status = controller.status
-                self.get_logger().info(
-                    f'N3 optimizer: point={self.n_now}/{len(self.X)}, '
-                    f'normal_force={status.get("normal_force", float("nan")):.3f}, '
-                    f'tangent_force={status.get("tangent_force", float("nan")):.3f}, '
-                    f'force_norm={status.get("force_norm", float("nan")):.3f}, '
-                    f'moment_norm={status.get("moment_norm", float("nan")):.3f}, '
-                    f'mu_safe={status.get("mu_safe", float("nan")):.4f}, '
-                    f'mu_max_estimate={status.get("mu_max_estimate", float("nan")):.4f}, '
-                    f'friction_limit={status.get("friction_limit", float("nan")):.3f}, '
-                    f'stable_frames={status.get("stable_frames", 0)}/'
-                    f'{status.get("recovery_frames", 0)}, '
-                    f'normal_in_target={status.get("normal_in_target")}, '
-                    f'wrench_in_target={status.get("wrench_in_target")}, '
-                    f'friction_exceeded={status.get("friction_exceeded")}, '
-                    f'friction_adapting={status.get("friction_adapting")}, '
-                    f'hard_constraints={status.get("hard_constraints_ok")}, '
-                    f'tracking_allowed={status.get("tracking_allowed")}, '
-                    f'angle_error={status.get("angle_error", float("nan")):.6f}rad, '
-                    f'angle_error_deg={status.get("angle_error_deg", float("nan")):.4f}, '
-                    f'target_angular_rate={status.get("target_angular_rate", float("nan")):.6f}rad/s, '
-                    f'command_velocity(m/s,rad/s)={status.get("command_velocity")}, '
-                    f'linear_speed={status.get("linear_speed", float("nan")):.6f}m/s, '
-                    f'angular_speed={status.get("angular_speed", float("nan")):.6f}rad/s, '
-                    f'objective={status.get("objective_before", float("nan")):.4f}->'
-                    f'{status.get("objective_after", float("nan")):.4f}, '
-                    f'optimized_delta={status.get("optimized_delta_position")}, '
-                    f'object_motion={status.get("object_motion", float("nan")):.6g}, '
-                    f'wrench_change={status.get("object_wrench_change", float("nan")):.6g}, '
-                    f'solver_success={status.get("solver_success")}, '
-                    f'solver_iterations={status.get("solver_iterations")}, '
-                    f'solver_ms={status.get("solver_ms", float("nan")):.3f}, '
-                    f'controller_ms={status.get("controller_ms", float("nan")):.3f}, '
-                    f'solver_budget_exceeded={status.get("solver_budget_exceeded")}, '
-                    f'controller_budget_exceeded={status.get("controller_budget_exceeded")}, '
-                    f'solver_message={status.get("solver_message")}, '
-                    # f'advance={status.get("advance")}, settled={status.get("settled")}, '
-                    # f'no_progress_seconds={status.get("no_progress_seconds", float("nan")):.3f}, '
-                    f'mode={status.get("mode")}, reason={reason}')
-            self._n3_last_reason = reason
-            if advance:
-                self.n_now += 1
-            if ((reason == 'no_progress_timeout' or reason == 'friction_recovery')
-                    and len(self.X) - 4 <= self.n_now <= len(self.X) - 1):
-                self.get_logger().warning(
-                    'N3 trajectory treated as complete after no_progress_timeout '
-                    f'near the final points ({self.n_now}/{len(self.X)}).')
-                self.contact_rotation_motion_count += 1
-                self.initial = None
-                self.total_time = 0.0
-                self.n_now = 0
-                self.X, self.Y, self.Z, self.Q = None, None, None, None
-                self._trajectory_command_position = None
-                self._trajectory_velocity[:] = 0.0
-                self._reset_admittance_state()
-                self.force_control_flag = False
-                self.force_inside_flag = False
-                self.force_above_flag = False
-                self.moment_above_flag = False
-                self.z_delta = 0.0
-                self._n3_optimizer = None
-                self._n3_trajectory = None
-                if self.contact_rotation_motion_count >= len(self.small_rotation_sequence):
-                    threading.Thread(target=self._report_n3_lever_arm_fits,
-                                     args=(self._n3_lever_arm_segments,), daemon=True).start()
-                    self.contact_rotation_motion_count = 0
-                    self.N += 1
-        else:
-            self.contact_rotation_motion_count += 1
-            self.initial = None
-            self.total_time = 0.0
-            self.n_now = 0
-            self.X, self.Y, self.Z, self.Q = None, None, None, None
-            self._trajectory_command_position = None
-            self._trajectory_velocity[:] = 0.0
-            self._reset_admittance_state()
-            self.force_control_flag = False
-            self.force_inside_flag = False
-            self.force_above_flag = False
-            self.moment_above_flag = False
-            self.z_delta = 0.0
-            if self.contact_rotation_motion_count >= len(self.small_rotation_sequence):
-                threading.Thread(target=self._report_n3_lever_arm_fits,
-                                 args=(self._n3_lever_arm_segments,), daemon=True).start()
-                self.contact_rotation_motion_count = 0
-                self._n3_optimizer = None
-                self.N += 1
+            self._record_rotation_lever_arm_sample(quat)
+
+        k = self.n_now
+        target = np.array([self.X[k], self.Y[k], self.Z[k]])
+        command, orientation, advance = controller.step(
+            position, quat, force, moment, target, self.Q[k],
+            self.world_rotation_line_point, clouds, sensor_times, self.contact_active,
+            final_point=k == len(self.X) - 1, force_control=not in_target_range,
+            wrench_in_target=in_target_range)
+        status = controller.status
+        if status.get('mode') == 'recovery' and status.get('pid_recovery'):
+            self.force_control_flag = True
+            self.force_above_flag |= (status['normal_force'] <= 0.1
+                                      or not 0.5 < status['force_norm'] < 10.0)
+            self.moment_above_flag |= not 0.05 < status['moment_norm'] < 40.0
+            error = self._vertical_error(status['force_norm'], status['moment_norm'])
+            correction = self._pid_velocity(2, error)
+            command = position.copy()
+            command[2] += correction / self.freq
+            controller.command_position = command.copy()
+            controller.previous_velocity[2] = correction
+        elif self.force_control_flag and controller.wrench_recovery_started_at is None:
+            self._reset_force_control()
+        self.cmd.position.x, self.cmd.position.y, self.cmd.position.z = command
+        self.cmd.orientation.x, self.cmd.orientation.y, self.cmd.orientation.z, self.cmd.orientation.w = orientation
+        reason = status.get('reason', '')
+        if self.i % 75 == 0 or reason != self._rotation_last_reason:
+            self.get_logger().info(
+                f'N2 optimizer: point={k}/{len(self.X)}, mode={status.get("mode")}, '
+                f'reason={reason}, force={status.get("force_norm")}, moment={status.get("moment_norm")}, '
+                f'optimized_delta={status.get("optimized_delta_position")}')
+        self._rotation_last_reason = reason
+        if advance:
+            segment = self._rotation_lever_arm_segments[-1]
+            segment['frame_count'] += 1
+            if segment['frame_count'] % 5 == 0:
+                previous_quat = segment['samples'][-1][3]
+                if (R.from_quat(quat) * R.from_quat(previous_quat).inv()).magnitude() > 1e-6:
+                    self._record_rotation_lever_arm_sample(quat)
+            self.n_now += 1
+        near_end = (reason in ('no_progress_timeout', 'friction_recovery')
+                    and self.n_now >= len(self.X) - 4)
+        if self.n_now < len(self.X) and not near_end:
+            return
+        if near_end:
+            self.get_logger().warning(f'N2 segment stopped near endpoint: {reason}')
+            self._rotation_optimizer = None
+        self.contact_rotation_motion_count += 1
+        self._rotation_trajectory = None
+        if self.contact_rotation_motion_count < len(self.small_rotation_sequence):
+            self._finish_trajectory(2)
+            return
+        threading.Thread(target=self._report_rotation_lever_arm_fits,
+                         args=(self._rotation_lever_arm_segments,), daemon=True).start()
+        self.contact_rotation_motion_count = 0
+        self._rotation_optimizer = None
+        self._finish_trajectory(3)
 
     def publish_at_time(self):
         self.cmd = copy.deepcopy(self.current)  ##发布量的原始值为当前位置
-        current_time = self.get_clock().now().to_msg().sec + \
-                       self.get_clock().now().to_msg().nanosec * 1e-9
+        stamp = self.get_clock().now().to_msg()
+        current_time = stamp.sec + stamp.nanosec * 1e-9
+        if self.N in (1, 2, 3):
+            # 力矩还依赖两侧位移云。已启动的偏转优化器自行检查另外七路输入。
+            inputs = ('D_l', 'D_r')
+            if self.N != 2 or self._rotation_optimizer is None:
+                inputs += ROTATION_INPUTS
+            oldest = min(self._input_times.get(key, -np.inf) for key in inputs)
+            if time.monotonic() - oldest > self._rotation_config.sensor_timeout:
+                self._rotation_reference_samples.clear()
+                self._contact_region_samples.clear()
+                self.get_logger().warning('Waiting for fresh pose and tactile data.', throttle_duration_sec=1.0)
+                return
         if not self._realtime_tactile_sample_ready():
+            self._rotation_reference_samples.clear()
+            self._contact_region_samples.clear()
             if self.i % 100 == 0:
                 self.get_logger().info('Waiting for complete realtime Tac3D data.')
             return
@@ -1855,7 +1035,7 @@ class MinimumJerkPosePlanner(Node):
             f_x = f_x - self.f_x_mean
             f_y = f_y - self.f_y_mean
             f_z = f_z - self.f_z_mean
-            
+
             self.F_x.append(f_x)
             self.F_y.append(f_y)
             self.F_z.append(f_z)
@@ -1893,17 +1073,17 @@ class MinimumJerkPosePlanner(Node):
                 self.R_z.append(0.0)
             else:
                 """由实时缓存计算夹爪坐标系合力和合力矩。"""
-                position_left = np.asarray(self.Position_left, dtype=float)[-baseline_frames:]
-                position_right = np.asarray(self.Position_right, dtype=float)[-baseline_frames:]
-                displacement_left = np.asarray(self.Displacement_left, dtype=float)[-baseline_frames:]
-                displacement_right = np.asarray(self.Displacement_right, dtype=float)[-baseline_frames:]
-                fordis_left = np.asarray(self.Force_dis_left, dtype=float)[-baseline_frames:]
-                fordis_right = np.asarray(self.Force_dis_right, dtype=float)[-baseline_frames:]
-        
+                position_left = np.asarray(self.Position_left[-baseline_frames:], dtype=float)
+                position_right = np.asarray(self.Position_right[-baseline_frames:], dtype=float)
+                displacement_left = np.asarray(self.Displacement_left[-baseline_frames:], dtype=float)
+                displacement_right = np.asarray(self.Displacement_right[-baseline_frames:], dtype=float)
+                fordis_left = np.asarray(self.Force_dis_left[-baseline_frames:], dtype=float)
+                fordis_right = np.asarray(self.Force_dis_right[-baseline_frames:], dtype=float)
+
                 # Tac3D 的分布力也需要使用接触前样本消除零偏。
                 fordis_left = fordis_left - self.fordis_left_mean
                 fordis_right = fordis_right - self.fordis_right_mean
-        
+
                 # 计算传感器坐标系下的力矩。
                 torque_left_sensor = np.cross(position_left, fordis_left)  # (T, 400, 3)
                 torque_right_sensor = np.cross(position_right, fordis_right)  # (T, 400, 3)
@@ -1957,312 +1137,40 @@ class MinimumJerkPosePlanner(Node):
                 ##计算合力矢量
                 f_vec = np.array([f_x, f_y, f_z])
                 r_vec = moment[-1]
-                force_window = np.column_stack((
-                    list(self.F_x[-(self.window_size - 1):]) + [f_x],
-                    list(self.F_y[-(self.window_size - 1):]) + [f_y],
-                    list(self.F_z[-(self.window_size - 1):]) + [f_z],
-                ))
-                moment_window = np.column_stack((
-                    list(self.R_x[-(self.window_size - 1):]) + [r_vec[0]],
-                    list(self.R_y[-(self.window_size - 1):]) + [r_vec[1]],
-                    list(self.R_z[-(self.window_size - 1):]) + [r_vec[2]],
-                ))
-                f_projec_mean = np.mean(force_window, axis=0)
-                r_projec_mean = np.mean(moment_window, axis=0)
-                force_norm = np.linalg.norm(f_projec_mean)
-                moment_norm = np.linalg.norm(r_projec_mean)
-                force_in_target_range = 0.5 < force_norm < 10.0
-                moment_in_target_range = 0.05 < moment_norm < 40.0
-                in_target_range = force_in_target_range and moment_in_target_range
-                if self.N == 2 and self.active_probe_start_frame is not None:
-                    self.active_probe_positions.append(
-                        np.array([self.current.position.x, self.current.position.y, self.current.position.z],
-                                 dtype=np.float64))
-                    self.active_probe_forces.append(f_vec.copy())
                 self.R_x.append(r_vec[0])
                 self.R_y.append(r_vec[1])
                 self.R_z.append(r_vec[2])
+                # N0 保持原来的滤波方式。后续阶段每帧只统计一次。
+                forces = np.column_stack([a[-self.window_size:] for a in (self.F_x, self.F_y, self.F_z)])
+                if self.N == 0:
+                    forces = np.vstack((forces[1:], f_vec))
+                moments = np.column_stack([a[-self.window_size:] for a in (self.R_x, self.R_y, self.R_z)])
+                force_norm = np.linalg.norm(forces.mean(axis=0))
+                moment_norm = np.linalg.norm(moments.mean(axis=0))
 
-                if self.N == 3:
-                    if getattr(self, '_n3_pid_recovery_active', False):
-                        self.force_control_flag = True
-                    elif not in_target_range:
-                        self.force_control_flag = True
-                        self.force_above_flag = not force_in_target_range
-                        self.moment_above_flag = not moment_in_target_range
-                        self.force_pid_integral = 0.0
-                        self.force_pid_previous_error = 0.0
-                        self.force_pid_cycles = 0
-                    elif self.force_control_flag:
-                        self.force_control_flag = False
-                        self.force_above_flag = False
-                        self.moment_above_flag = False
-                    if not self._collect_n3_reference_sample(f_vec, in_target_range):
-                        self.cmd.position.x = self.current.position.x
-                        self.cmd.position.y = self.current.position.y
-                        self.cmd.position.z = self.current.position.z
-                        self.cmd.orientation.x = self.current.orientation.x
-                        self.cmd.orientation.y = self.current.orientation.y
-                        self.cmd.orientation.z = self.current.orientation.z
-                        self.cmd.orientation.w = self.current.orientation.w
-                        self.pose_pub.publish(self.cmd)
-                        return
-                    self._publish_n3_optimized(
-                        f_vec, r_vec, force_control=self.force_control_flag,
-                        wrench_in_target=in_target_range)
-                    self.pose_pub.publish(self.cmd)
-                    return
-
-                self._update_contact_region(f_vec, r_vec)
-                self._update_contact_safety(f_vec, r_vec)
-                if self.contact_active and not self.force_control_flag:
-                    admittance_offset = self._update_admittance(f_vec, r_vec)
-                else:
-                    self.admittance_displacement[:] = 0.0
-                    self.admittance_velocity[:] = 0.0
-                    admittance_offset = self.admittance_displacement.copy()
-                delta_x, delta_y, delta_z = admittance_offset[:3]
-                # tangent_norm = np.linalg.norm(self._tangent_direction)
-                # if tangent_norm > 1e-9:
-                #     tangent_component = np.dot(admittance_offset[:3], self._tangent_direction)
-                #     delta_x, delta_y, delta_z = (
-                #         admittance_offset[:3]
-                #         - (1.0 - self._tangent_admittance_scale)
-                #         * tangent_component * self._tangent_direction
-                #     )
-                if self.N == 2:
-                    delta_x, delta_y, delta_z = 0.0, 0.0, 0.0
-                    delta_quat = np.array([0.0, 0.0, 0.0, 1.0])
-                else:
-                    delta_quat = R.from_rotvec(admittance_offset[3:]).as_quat()
-
-                if self.force_control_flag:  ##接触力调整阶段，保持一个恒定的接触力（目前为z方向恒定，后续扩展到其他方向）
-                    target_range_adjust = (0.5 < moment_norm < 40.0 and 2.1 < force_norm < 2.5) if self.force_above_flag and not self.moment_above_flag else (18 < moment_norm < 22.0 and 0.7 < force_norm < 2.0)
-
-                    if target_range_adjust:
-                        self.force_control_flag = False
-                        self.force_above_flag = False
-                        self.moment_above_flag = False
-                        self.force_pid_integral = 0.0
-                        self.force_pid_previous_error = 0.0
-                        self.force_pid_cycles = 0
-                        self.get_logger().info('Contact force within target range!')
-                        if self.N == 1:
-                            ## 向下运动接触后，重置以接收新目标
-                            self.get_logger().info('Trajectory complete.')
-                            self.initial = None
-                            self.total_time = 0.0
-                            self.n_now = 0
-                            self.admittance_displacement[:] = 0.0
-                            self.admittance_velocity[:] = 0.0
-                            self.X, self.Y, self.Z, self.Q = None, None, None, None
-                            self.force_inside_flag = False
-                            self.z_delta = 0.0
-                            self.N += 1
-                    else:
-                        # self.force_pid_cycles += 1
-                        target_moment, target_force = 19.0, 2.3
-                        if self.force_above_flag and not self.moment_above_flag:
-                            error = force_norm - target_force
-                        elif self.moment_above_flag and not self.force_above_flag:
-                            error = 0.3 * (moment_norm - target_moment)
-                        elif self.force_above_flag and self.moment_above_flag:
-                            error = (0.3 * (moment_norm - target_moment) +
-                                                                 force_norm - target_force)
-                        else:
-                            self.get_logger().info('Unexpected force/moment state.')
-                            error = 0.0
-
-                        self.force_pid_integral = np.clip(
-                            self.force_pid_integral + error / self.freq, -0.05, 0.05)
-                        derivative = (error - self.force_pid_previous_error) * self.freq
-                        self.force_pid_previous_error = error
-                        correction = 0.0035 * error + 0.001 * derivative
-                        correction = float(np.clip(correction, -0.0035, 0.0035))
-                        self.cmd.position.z += correction / self.freq
-                        ##保存z方向的偏移量，后续轨迹规划的起点为当前点加上这个偏移量
-                        self.z_delta += correction / self.freq
-                        self.get_logger().info(f'Contact force adjustment: error={error:.4f}, correction={correction:.6f}')
-
-                    # if self.count < self.window_size:  ##计算最近若干个值的均值
-                    #     self.sum += r_vec
-                    #     self.buffer[self.pos] = r_vec
-                    #     self.count += 1
-                    #     self.pos = (self.pos + 1) % self.window_size
-                    # else:
-                    #     self.sum += r_vec - self.buffer[self.pos]
-                    #     self.buffer[self.pos] = r_vec
-                    #     self.pos = (self.pos + 1) % self.window_size
-                    #     r_projec_mean = self.sum / self.count
-
-                else:
-                    ##发布A_star得到的期望目标点，执行轨迹规划的结果
-                    if self.X is not None:
-                        if self.n_now < self.X.shape[0]:  ##轨迹追踪还没有进行完
-                            trajectory_index = self.n_now
-                            current_pose = np.array(
-                                [self.current.position.x, self.current.position.y, self.current.position.z])
-                            last_pose = np.array([self.X[trajectory_index], self.Y[trajectory_index], self.Z[trajectory_index]])
-                            if self.contact_active: ##已经接触的话只比较x和y方向的误差
-                                current_pose = np.array([self.current.position.x, self.current.position.y, 0.0])
-                                last_pose = np.array([self.X[trajectory_index], self.Y[trajectory_index], 0.0])
-                            ## 姿态误差的计算
-                            current_quat = np.array([self.current.orientation.x, self.current.orientation.y,
-                                                     self.current.orientation.z, self.current.orientation.w])
-                            last_quat = self.Q[trajectory_index]
-                            self.n_now += 1
-                            if self.n_now < self.X.shape[0]:
-                                next_pose = np.array([self.X[self.n_now], self.Y[self.n_now], self.Z[self.n_now]])
-                                self.v_vec = next_pose - last_pose  ##运动方向矢量
-                            else:
-                                self.v_vec = np.zeros(3, dtype=float)
-
-                            if in_target_range:
-                                if self.contact_active is False:
-                                    self.contact_active = True
-                                    self.contact_start_frame = len(self.Pose) - 1
-                                    self.get_logger().info(f'start contact at {self.contact_start_frame} frame')
-                            else:
-                                if self.contact_active or force_norm > 11.0 or moment_norm > 50.0:
-                                    self.force_control_flag = True  ##接触力超出阈值，进入接触力调整的阶段
-                                    ##区分wrench调整阶段的调整对象
-                                    self.force_above_flag = not force_in_target_range
-                                    self.moment_above_flag = not moment_in_target_range
-
-                                    self.force_pid_integral = 0.0
-                                    self.force_pid_previous_error = 0.0
-                                    self.force_pid_cycles = 0
-                                    self.z_delta = 0.0
-                                    self.get_logger().info('Enter contact force adjustment.')
-                                    self.get_logger().info(f'r_vec= {r_vec}, f_vec= {f_vec}')
-                                    if self.N == 2 and self.active_probe_motion_count < 8:
-                                        self.n_now = self.X.shape[0]
-                                        self.get_logger().info(
-                                            'Active stiffness probe stopped because wrench left target range.')
-            
-                            # if (self.N == 2 and self.active_probe_motion_count < 8
-                            #         and not in_target_range):
-                            #     pass
-                            if trajectory_index < self.X.shape[0]:  ##轨迹还未执行完，继续执行轨迹
-                                desired_position = np.array([
-                                    self.X[trajectory_index] + delta_x,
-                                    self.Y[trajectory_index] + delta_y,
-                                    self.Z[trajectory_index] + delta_z if (not self.contact_active or self.N == 2) else self.cmd.position.z + self.admittance_velocity[2] / self.freq
-                                ])
-                                smoothed_position = self._smooth_trajectory_position(desired_position)
-                                self.cmd.position.x, self.cmd.position.y, self.cmd.position.z = smoothed_position
-                                compliant_quat = self._apply_orientation_offset(
-                                    self.Q[trajectory_index], delta_quat)
-                                self.cmd.orientation.x = compliant_quat[0]
-                                self.cmd.orientation.y = compliant_quat[1]
-                                self.cmd.orientation.z = compliant_quat[2]
-                                self.cmd.orientation.w = compliant_quat[3]
-
-                            else:
-                                self.cmd.position.x += self.admittance_velocity[0] / self.freq
-                                self.cmd.position.y += self.admittance_velocity[1] / self.freq
-                                self.cmd.position.z += self.admittance_velocity[2] / self.freq
-                                current_quat = np.array([
-                                    self.cmd.orientation.x, self.cmd.orientation.y,
-                                    self.cmd.orientation.z, self.cmd.orientation.w
-                                ])
-                                compliant_quat = self._apply_orientation_offset(
-                                    current_quat,
-                                    R.from_rotvec(self.admittance_velocity[3:] / self.freq).as_quat())
-                                self.cmd.orientation.x = compliant_quat[0]
-                                self.cmd.orientation.y = compliant_quat[1]
-                                self.cmd.orientation.z = compliant_quat[2]
-                                self.cmd.orientation.w = compliant_quat[3]
-
-                        else:
-                            ## 重置以接收新目标
-                            self.get_logger().info('Trajectory complete.')
-                            if self.N == 2:
-                                self.active_probe_motion_count += 1
-                            self.initial = None
-                            self.total_time = 0.0
-                            self.n_now = 0
-                            self._trajectory_command_position = None
-                            self._trajectory_velocity[:] = 0.0
-                            self.admittance_displacement[:] = 0.0
-                            self.admittance_velocity[:] = 0.0
-                            self.X, self.Y, self.Z, self.Q = None, None, None, None
-                            self.force_inside_flag = False
-                            self.force_above_flag = False
-                            self.moment_above_flag = False
-                            self.z_delta = 0.0
-                            if self.N == 2:
-                                if self.active_probe_motion_count > 8:
-                                    self._estimate_active_stiffness_and_normal()
-                                    self.active_probe_start_frame = None
-                                    self.active_probe_origin = None
-                                    self.active_probe_motion_count = 0
-                                    self.N += 1
-                                    if self.N == 3:
-                                        self._start_n3_reference_collection()
-                            elif self.N == 3:
-                                self.contact_rotation_motion_count += 1
-                                if self.contact_rotation_motion_count >= len(self.small_rotation_sequence):
-                                    self.contact_rotation_motion_count = 0
-                                    self.N += 1
-                            else:
-                                self.N += 1
-
-                    else:
-                        if self.N < 4:
-                            self.As_planner()
-                        else:
-                            self.get_logger().info('The Planning Process has ended!')
+                if self.X is None:
+                    if self.N < 4:
+                        self.As_planner()
+                elif self.N == 0:
+                    self._publish_initial(f_vec, r_vec, force_norm, moment_norm)
+                elif self.N == 1:
+                    self._publish_approach(f_vec, r_vec, force_norm, moment_norm)
+                elif self.N == 2:
+                    in_range = 0.5 < force_norm < 10.0 and 0.05 < moment_norm < 40.0
+                    self._publish_rotation_optimized(f_vec, r_vec, in_range)
+                elif self.N == 3:
+                    self._publish_horizontal(f_vec, r_vec, force_norm, moment_norm)
                 self.pose_pub.publish(self.cmd)
 
                 if self.i % 75 == 0:
-                    # self.get_logger().info(f'Fr_r= {self.Fr_r}, Fr_l= {self.Fr_l}')
-                    if self.contact_active:
-                        self._start_contact_line_estimation_async()
-                    self.get_logger().info(f'N={self.N}')
-                    self.get_logger().info(f'F_x= {f_x}, F_y= {f_y}, F_z= {f_z}')
-                    self.get_logger().info(f'Contact region candidates (object frame): {self.contact_region_candidates}')
-                    if self.X is not None:
-                        self.get_logger().info(
-                            f'delta_x= {delta_x}, delta_y= {delta_y}, delta_z= {delta_z}, '
-                            f'v_vec= {self.v_vec}, r_vec= {np.linalg.norm(r_vec):.2f}/{r_vec}, f_vec= {np.linalg.norm(f_vec):.2f}/{f_vec}, n_now= {self.n_now}/{self.X.shape[0]}'
-                            f'mu= {self.friction_coefficient:.3f}, slip_score= {self._tactile_feature_score:.3f}')
-                    if self.force_control_flag:
-                        self.get_logger().info(
-                            f'delta_x= {delta_x}, delta_y= {delta_y}, delta_z= {delta_z}, '
-                            f'v_vec= {self.v_vec}, r_vec= {np.linalg.norm(r_vec):.2f}/{r_vec}, f_vec= {np.linalg.norm(f_vec):.2f}/{f_vec}'
-                            f'mu= {self.friction_coefficient:.3f}, slip_score= {self._tactile_feature_score:.3f}')
-                    with self.contact_line_lock:
-                        contact_line_rebuild_result = self.contact_line_rebuild_result
-                    if contact_line_rebuild_result is not None:
-                        self.get_logger().info(
-                            f'rebuild_contact_point(mm)= '
-                            f'{contact_line_rebuild_result.representative_point}, '
-                            f'rebuild_contact_line= '
-                            f'{contact_line_rebuild_result.representative_direction}'
-                        )
-                    elif self.contact_active:
-                        self.get_logger().info('contact_line= estimating...')
+                    self.get_logger().info(
+                        f'N={self.N}, point={self.n_now}/{len(self.X)}, F={f_vec}, M={r_vec}, '
+                        f'force_control={self.force_control_flag}, '
+                        f'Gripper_pose={self.Pose[-1]}, Gripper_quat={self.Quat[-1]}')
 
-
-import copy
-import math
-import multiprocessing as mp
-import os
-import queue
-import threading
-import time
-from types import SimpleNamespace
-
-import numpy as np
-import rclpy
-from geometry_msgs.msg import Pose
-from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
-from rclpy.executors import MultiThreadedExecutor
-from scipy.spatial.transform import Rotation as R
 
 ESTIMATION_QUEUE_MAX_SIZE = 500
-ESTIMATION_FRAME_MAX_COUNT = 500
+ESTIMATION_FRAME_MAX_COUNT = 75
 CONTROL_PERIOD_SECONDS = 0.01
 HISTORY_MAX_FRAMES = 500
 SAVE_QUEUE_MAX_SIZE = 4
@@ -2355,10 +1263,6 @@ def _current_factor_graph_result(
     point = estimator.point_array(values.atPoint3(estimator.line_point_key(index)))
     direction = normalize(
         estimator.point_array(values.atPoint3(estimator.line_direction_key(index)))
-    )
-    reference = estimator.gripper_poses[index, :3, 3]
-    representative_point = line_point_near_reference(
-        point, direction, reference
     )
     return {
         "type": "estimate",
@@ -2545,7 +1449,7 @@ class AsyncNpzWriter:
         self.dropped_jobs = 0
         self.errors = []
 
-    def submit(self, path, *, wait_for_space=False, **data) -> None:
+    def submit(self, path, *, wait_for_space=False, **data) -> bool:
         safe_data = {
             name: list(value) if isinstance(value, list) else np.array(value, copy=True)
             for name, value in data.items()
@@ -2558,6 +1462,8 @@ class AsyncNpzWriter:
                 self._queue.put_nowait(job)
             except queue.Full:
                 self.dropped_jobs += 1
+                return False
+        return True
 
     def _run(self) -> None:
         while True:
@@ -2624,15 +1530,17 @@ class DecoupledMinimumJerkPosePlanner(MinimumJerkPosePlanner):
         self.control_samples = 0
         self.stream_chunk_index = 0
         self.stream_records = []
+        self.stream_contact_point_index = 0
         self.force_torque_plot_history = {
             "Time": [], "F_x": [], "F_y": [], "F_z": [],
             "R_x": [], "R_y": [], "R_z": [], "Pose": [],
         }
+        self.rebuild_contact_point_history = []
 
     def on_pose(self, msg):
         with self.pose_state_lock:
             self.latest_pose = copy.deepcopy(msg)
-            self._n3_note_sample('pose')
+            self._note_sample('pose')
 
     def on_Mr_l(self, msg):
         super().on_Mr_l(msg)
@@ -2643,9 +1551,6 @@ class DecoupledMinimumJerkPosePlanner(MinimumJerkPosePlanner):
         super().on_Mr_r(msg)
         if len(self.Matrix_right) > HISTORY_MAX_FRAMES:
             del self.Matrix_right[:-HISTORY_MAX_FRAMES]
-
-    def _start_contact_line_estimation_async(self):
-        return
 
     def _advance_pose_state(self, msg):
         if self.initial is None:  ##确定任务规划的起点
@@ -2690,36 +1595,19 @@ class DecoupledMinimumJerkPosePlanner(MinimumJerkPosePlanner):
                         self.F_x_1 = np.append(self.F_x_1, f_x)
                         self.F_y_1 = np.append(self.F_y_1, f_y)
                         self.F_z_1 = np.append(self.F_z_1, f_z)
-                        # self.R_x_1 = np.append(self.R_x_1, r_x)
-                        # self.R_y_1 = np.append(self.R_y_1, r_y)
-                        # self.R_z_1 = np.append(self.R_z_1, r_z)
                         self.m += 1
                     elif self.m == 20:
                         self.f_x_mean = np.mean(self.F_x_1)
                         self.f_y_mean = np.mean(self.F_y_1)
                         self.f_z_mean = np.mean(self.F_z_1)
-                        # self.r_x_mean = np.mean(self.R_x_1)
-                        # self.r_y_mean = np.mean(self.R_y_1)
-                        # self.r_z_mean = np.mean(self.R_z_1)
                         self.get_logger().info(
                             f'The mean initial force is f_x={self.f_x_mean}, f_y={self.f_y_mean}, f_z={self.f_z_mean}'
                         )
                         self.m += 1
                     else:
-                        self._publish_without_blocking_save()
+                        self.publish_at_time()
 
         self.i += 1
-
-    def _publish_without_blocking_save(self):
-        original_savez = np.savez
-        np.savez = self._submit_async_save
-        try:
-            super().publish_at_time()
-        finally:
-            np.savez = original_savez
-
-    def _submit_async_save(self, path, **data):
-        self.async_writer.submit(path, **data)
 
     def control_timer_callback(self):
         started_at = time.perf_counter()
@@ -2740,8 +1628,6 @@ class DecoupledMinimumJerkPosePlanner(MinimumJerkPosePlanner):
 
         previous_sample_count = len(self.Time)
         previous_contact_active = self.contact_active
-        previous_force_control = self.force_control_flag
-        previous_stage = self.N
         self._advance_pose_state(pose)
 
         if not previous_contact_active and self.contact_active:
@@ -2766,13 +1652,6 @@ class DecoupledMinimumJerkPosePlanner(MinimumJerkPosePlanner):
         with self.contact_line_lock:
             self.contact_line_rebuild_result = None
         self._drain_estimation_queue()
-        self._slip_feature_history = []
-        self._friction_samples = []
-        self.friction_coefficient = 0.3
-        self.slip_pause = False
-        self.contact_lost_pause = False
-        self._slip_recovery_count = 0
-        self._contact_recovery_count = 0
         _put_latest(self.estimation_queue, {
             "type": "reset",
             "session_id": self.contact_session_id,
@@ -2785,11 +1664,10 @@ class DecoupledMinimumJerkPosePlanner(MinimumJerkPosePlanner):
             "session_id": self.contact_session_id,
         })
         self.contact_active = False
-        self.contact_start_frame = None
         self.contact_session_sample_count = 0
 
     def _queue_latest_estimation_sample(self):
-        if self.N != 3 or not self.contact_active or not self.Pose or not self.R_x:
+        if not self.N_list or self.N_list[-1] != 2 or not self.contact_active or not self.Pose or not self.R_x:
             return
         self.contact_session_sample_count += 1
         if (
@@ -2848,15 +1726,15 @@ class DecoupledMinimumJerkPosePlanner(MinimumJerkPosePlanner):
             self.estimation_result_age = max(
                 0.0, time.monotonic() - float(result["queued_at"])
             )
+            point = np.array(result["representative_point"], dtype=float, copy=True)
             with self.contact_line_lock:
                 self.contact_line_rebuild_result = SimpleNamespace(
-                    representative_point=np.array(
-                        result["representative_point"], dtype=float, copy=True
-                    ),
+                    representative_point=point,
                     representative_direction=np.array(
                         result["representative_direction"], dtype=float, copy=True
                     ),
                 )
+            self.rebuild_contact_point_history.append((float(result["sample_time"]), *point))
             self.get_logger().info(
                 f'rebuild_contact_point(mm)= {result["representative_point"]}, '
                 f'rebuild_contact_line= {result["representative_direction"]}, '
@@ -2887,23 +1765,32 @@ class DecoupledMinimumJerkPosePlanner(MinimumJerkPosePlanner):
             "Displacement_right": self.Displacement_right[-1],
             "Matrix_left": self.Mr_l,
             "Matrix_right": self.Mr_r,
-            "N": self.N_list,
+            "N": self.N_list[-1],
         })
-        if len(self.stream_records) >= HISTORY_MAX_FRAMES:
+        if len(self.stream_records) > HISTORY_MAX_FRAMES:
             self._flush_stream_records()
 
-    def _flush_stream_records(self):
+    def _flush_stream_records(self, *, final=False):
+        """Save buffered samples and new estimates, leaving one sample for shutdown."""
         if not self.stream_records:
             return
-        records = self.stream_records
-        self.stream_records = []
+        record_count = len(self.stream_records) if final else HISTORY_MAX_FRAMES
+        records = self.stream_records[:record_count]
+        del self.stream_records[:record_count]
         data = {
             name: [record[name] for record in records]
             for name in records[0]
         }
+        contact_history = np.asarray(
+            self.rebuild_contact_point_history[self.stream_contact_point_index:], dtype=float
+        ).reshape(-1, 4)
         path = f'Force_data_stream_{self.stream_chunk_index:06d}.npz'
         self.stream_chunk_index += 1
-        self.async_writer.submit(path, **data)
+        if self.async_writer.submit(
+                path, wait_for_space=final, **data,
+                rebuild_contact_point=contact_history[:, 1:],
+                rebuild_contact_point_time=contact_history[:, 0]):
+            self.stream_contact_point_index += len(contact_history)
 
     def _trim_histories(self):
         aligned_histories = (
@@ -2969,8 +1856,10 @@ class DecoupledMinimumJerkPosePlanner(MinimumJerkPosePlanner):
         self.control_period_overruns = 0
 
     def request_final_save(self):
-        self._flush_stream_records()
+        self._flush_stream_records(final=True)
         self._save_force_torque_plot()
+        contact_history = np.asarray(self.rebuild_contact_point_history, dtype=float).reshape(-1, 4)
+        contact_points = contact_history[:, 1:]
         self.async_writer.submit(
             'Force_data_decoupled_final.npz',
             wait_for_space=True,
@@ -2992,8 +1881,14 @@ class DecoupledMinimumJerkPosePlanner(MinimumJerkPosePlanner):
             Time=self.Time,
             Quat=self.Quat,
             slip_score=self.Slip_score,
-            N = self.N
+            N=self.N_list,
+            rebuild_contact_point=contact_points,
+            rebuild_contact_point_time=contact_history[:, 0],
         )
+        try:
+            np.save('rebuild_contact_point.npy', contact_points)
+        except OSError as exc:
+            self.get_logger().error(f'Failed to save rebuild_contact_point.npy: {exc}')
 
     def _save_force_torque_plot(self):
         """Save complete force/moment and end-effector position time histories."""
@@ -3049,14 +1944,46 @@ class DecoupledMinimumJerkPosePlanner(MinimumJerkPosePlanner):
         except Exception as exc:
             self.get_logger().error(f'Failed to save force/moment or position time-series plot: {exc}')
 
+    def _save_rebuild_contact_point_plot(self):
+        if not self.rebuild_contact_point_history:
+            return
+
+        try:
+            import matplotlib
+            matplotlib.use('Agg')
+            import matplotlib.pyplot as plt
+
+            history = np.asarray(self.rebuild_contact_point_history, dtype=float)
+            time_data = history[:, 0] - history[0, 0]
+            figure, axes = plt.subplots(3, 1, sharex=True, figsize=(12, 9))
+            try:
+                for coordinate, (axis, label) in enumerate(zip(axes, ('X', 'Y', 'Z')), start=1):
+                    axis.plot(time_data, history[:, coordinate], label=label, marker='.', markersize=3)
+                    axis.set_ylabel(f'{label} (mm)')
+                    axis.grid(True, alpha=0.3)
+                    axis.legend()
+                axes[0].set_title('Reconstructed contact point history')
+                axes[-1].set_xlabel('Time (s)')
+                figure.tight_layout()
+                figure.savefig('Rebuild_contact_point_time_series.png', dpi=150)
+            finally:
+                plt.close(figure)
+            self.get_logger().info(
+                'Saved contact point time-series plot: Rebuild_contact_point_time_series.png')
+        except Exception as exc:
+            self.get_logger().error(f'Failed to save contact point time-series plot: {exc}')
+
     def shutdown_workers(self):
-        self._flush_stream_records()
         _put_latest(self.estimation_queue, {"type": "stop"})
         self.estimation_process.join(timeout=5.0)
         if self.estimation_process.is_alive():
             self.estimation_process.terminate()
             self.estimation_process.join(timeout=1.0)
-        self.async_writer.close()
+        try:
+            self._poll_estimation_results()
+            self.request_final_save()
+        finally:
+            self.async_writer.close()
 
 
 def main(args=None):
@@ -3077,8 +2004,8 @@ def main(args=None):
     except KeyboardInterrupt:
         pass
     finally:
-        node.request_final_save()
         node.shutdown_workers()
+        node._save_rebuild_contact_point_plot()
         executor.remove_node(node)
         node.destroy_node()
         rclpy.shutdown()
